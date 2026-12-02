@@ -1,0 +1,8 @@
+{
+  "workspace_dir": "workspace",
+  "facilities_file": "configs/facilities.json",
+  "annotation": {
+    "fps": 25,
+    "pig_labels": ["pig", "pigs", "swine", "piglet", "猪", "猪只"]
+  }
+}

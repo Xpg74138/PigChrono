@@ -1,0 +1,50 @@
+# Local datasets, annotations, reports, weights and vendored research checkouts.
+/workspace/
+/data/
+/datasets/
+/models/
+/third_party/
+/reports/
+/local/
+/configs/facilities.json
+/configs/zones.json
+/configs/*.local.json
+
+# Generated desktop bundles and packages belong in GitHub Releases.
+/build/
+/dist/
+*.egg-info/
+*.deb
+*.exe
+*.spec
+*.AppImage
+
+# Python, editors and local credentials.
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+coverage.xml
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+.codex
+.agents/
+.aws/
+
+# Safety net for exports copied outside the dataset directory.
+*__annotations.json
+*__posture_events.csv
+*__relation_events.csv
+*__behavior_events.csv
+*__manual_corrections.json
+*__scene_graphs.jsonl
+*__relations.png

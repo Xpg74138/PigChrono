@@ -1,0 +1,9 @@
+{
+  "schema_version": "pig-facilities/1.0",
+  "cameras": {
+    "default": {
+      "facilities": [],
+      "facilities_pending_sync": false
+    }
+  }
+}

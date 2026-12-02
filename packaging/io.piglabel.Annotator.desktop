@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=PigLabel
+Name[zh_CN]=猪只标注工作台
+Comment=SEG-based posture and relation annotation
+Exec=/opt/piglabel/PigLabel
+Icon=io.piglabel.Annotator
+Terminal=false
+Categories=Science;Graphics;
+StartupNotify=true
+StartupWMClass=io.piglabel.Annotator
