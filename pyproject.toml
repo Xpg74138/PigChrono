@@ -3,9 +3,9 @@ requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "piglabel"
-version = "0.2.0"
-description = "Offline SEG-based desktop annotation of pig posture and behaviour intervals."
+name = "pigchrono"
+version = "0.0.1"
+description = "SEG-guided temporal annotation of pig posture and behaviour."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
@@ -35,10 +35,11 @@ dev = [
 include = ["annot_pipeline*"]
 
 [project.scripts]
+pigchrono = "annot_pipeline.app:main"
 piglabel = "annot_pipeline.app:main"
 
 [tool.setuptools.package-data]
-annot_pipeline = ["resources/*.svg", "resources/fonts/*.otf", "resources/fonts/*.txt"]
+annot_pipeline = ["resources/*.svg", "resources/*.txt", "resources/fonts/*.otf", "resources/fonts/*.txt"]
 
 [tool.ruff]
 target-version = "py311"

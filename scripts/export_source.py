@@ -25,12 +25,13 @@ FILES = {
     "scripts/convert_annotations_json.py",
     "scripts/create_demo.py",
     "scripts/export_source.py",
+    "scripts/smoke_desktop.py",
 }
 SOURCE_DIRS = ("annot_pipeline", "tests", "packaging", ".github", "docs")
 SUFFIXES = {
     "annot_pipeline": {".py", ".svg", ".otf", ".txt"},
     "tests": {".py"},
-    "packaging": {".desktop"},
+    "packaging": {".desktop", ".iss"},
     ".github": {".yml", ".md"},
     "docs": {".md", ".png", ".svg"},
 }
@@ -54,7 +55,7 @@ def source_files(root: Path = ROOT) -> list[Path]:
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, default=ROOT / "dist/piglabel-source.zip")
+    parser.add_argument("--output", type=Path, default=ROOT / "dist/pigchrono-source.zip")
     parser.add_argument(
         "--list", action="store_true", help="Print paths without creating an archive"
     )
@@ -69,7 +70,7 @@ def main(argv=None):
     target.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(target, "x", compression=zipfile.ZIP_DEFLATED) as archive:
         for path in files:
-            archive.write(path, str(Path("piglabel") / path.relative_to(ROOT)))
+            archive.write(path, str(Path("pigchrono") / path.relative_to(ROOT)))
     print(f"Exported {len(files)} source files: {target}")
 
 

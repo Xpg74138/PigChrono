@@ -33,7 +33,7 @@ def build_command(output: Path) -> list[str]:
         "--onedir",
         "--windowed",
         "--name",
-        "PigLabel",
+        "PigChrono",
         "--paths",
         str(ROOT),
         "--distpath",
@@ -47,8 +47,15 @@ def build_command(output: Path) -> list[str]:
         "--add-data",
         str(ROOT / "LICENSE") + os.pathsep + "licenses",
     ]
+    for distribution in ("PySide6", "PySide6_Essentials", "PySide6_Addons", "shiboken6", "Pillow"):
+        command += ["--copy-metadata", distribution]
     if sys.platform == "win32":
-        command += ["--icon", str(output / "app.ico")]
+        command += [
+            "--icon",
+            str(output / "app.ico"),
+            "--version-file",
+            str(output / "version-info.txt"),
+        ]
     command += [str(ROOT / "annotate_desktop.py")]
     return command
 
@@ -77,6 +84,24 @@ def windows_icon(path: Path):
     _ = app
 
 
+def windows_version_info(path: Path, version: str):
+    numbers = tuple(int(part) for part in version.split(".")) + (0,)
+    text = f"""VSVersionInfo(
+    ffi=FixedFileInfo(filevers={numbers!r}, prodvers={numbers!r}, mask=0x3f,
+        flags=0x0, OS=0x40004, fileType=0x1, subtype=0x0, date=(0, 0)),
+    kids=[StringFileInfo([StringTable('040904B0', [
+        StringStruct('CompanyName', 'PigChrono project'),
+        StringStruct('FileDescription', 'PigChrono pig behaviour annotation'),
+        StringStruct('FileVersion', '{version}'),
+        StringStruct('InternalName', 'PigChrono'),
+        StringStruct('OriginalFilename', 'PigChrono.exe'),
+        StringStruct('ProductName', 'PigChrono'),
+        StringStruct('ProductVersion', '{version}')])]),
+        VarFileInfo([VarStruct('Translation', [1033, 1200])])])
+"""
+    path.write_text(text, encoding="utf-8")
+
+
 def make_deb(bundle: Path, destination: Path, version: str):
     if sys.platform != "linux" or platform.machine() not in {"x86_64", "amd64"}:
         raise RuntimeError("当前 .deb 配置只支持 Linux amd64；请在目标 Ubuntu 构建。")
@@ -84,24 +109,32 @@ def make_deb(bundle: Path, destination: Path, version: str):
         raise RuntimeError("缺少 dpkg-deb。")
     if not version or any(c not in "0123456789.+~-" for c in version):
         raise ValueError("版本号无效。")
-    with tempfile.TemporaryDirectory(prefix="piglabel-deb-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="pigchrono-deb-") as temporary:
         stage = Path(temporary)
-        shutil.copytree(bundle, stage / "opt/piglabel")
+        shutil.copytree(bundle, stage / "opt/pigchrono")
+        binaries = stage / "usr/bin"
+        binaries.mkdir(parents=True)
+        (binaries / "pigchrono").symlink_to("/opt/pigchrono/PigChrono")
         applications = stage / "usr/share/applications"
         applications.mkdir(parents=True)
-        shutil.copy2(ROOT / "packaging/io.piglabel.Annotator.desktop", applications)
+        shutil.copy2(ROOT / "packaging/io.pigchrono.Annotator.desktop", applications)
         icons = stage / "usr/share/icons/hicolor/scalable/apps"
         icons.mkdir(parents=True)
-        shutil.copy2(ROOT / "annot_pipeline/resources/app.svg", icons / "io.piglabel.Annotator.svg")
+        shutil.copy2(
+            ROOT / "annot_pipeline/resources/app.svg", icons / "io.pigchrono.Annotator.svg"
+        )
         control = stage / "DEBIAN"
         control.mkdir()
         # Runtime libraries still require verification on the minimum target OS.
         libc_version = platform.libc_ver()[1] or "2.35"
         content = (
-            f"Package: piglabel\nVersion: {version}\nArchitecture: amd64\n"
-            "Maintainer: PigLabel project\nSection: science\nPriority: optional\n"
+            f"Package: pigchrono\nVersion: {version}\nArchitecture: amd64\n"
+            "Maintainer: PigChrono project\nSection: science\nPriority: optional\n"
             f"Depends: libc6 (>= {libc_version}), libstdc++6, libgl1, libegl1, libxkbcommon0, "
-            "libxcb-cursor0, libxcb-xinerama0, libdbus-1-3, libwayland-client0\n"
+            "libxkbcommon-x11-0, libxcb-cursor0, libxcb-xinerama0, libxcb-icccm4, "
+            "libxcb-image0, libxcb-keysyms1, libxcb-render-util0, libxcb-shape0, "
+            "libxcb-xfixes0, libxcb-randr0, libfontconfig1, libfreetype6, "
+            "libdbus-1-3, libwayland-client0\n"
             "Description: SEG-based posture and relation annotation workbench\n"
         )
         # Generated package metadata, not source/configuration editing.
@@ -118,6 +151,8 @@ def main(argv=None):
     parser.add_argument("--version", default=VERSION)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
+    if args.version != VERSION:
+        parser.error("--version 必须与 pyproject.toml 的版本一致。")
     output = args.output.resolve()
     if output == ROOT or ROOT in output.parents and output.parts[-1] in {"annot_pipeline", "tests"}:
         parser.error("请选择独立构建输出目录。")
@@ -127,7 +162,7 @@ def main(argv=None):
             {
                 "platform": sys.platform,
                 "command": command,
-                "deb": str(output / f"piglabel_{args.version}_amd64.deb") if args.deb else None,
+                "deb": str(output / f"pigchrono_{args.version}_amd64.deb") if args.deb else None,
             },
             ensure_ascii=False,
             indent=2,
@@ -137,17 +172,18 @@ def main(argv=None):
         return 0
     if importlib.util.find_spec("PyInstaller") is None:
         parser.error("缺少构建依赖；先运行 python -m pip install '.[desktop-build]'。")
-    marker = output / ".piglabel-build"
+    marker = output / ".pigchrono-build"
     if output.exists() and any(output.iterdir()) and not marker.is_file():
         parser.error("输出目录非空且不是本工具创建的构建目录；请选择新的空目录。")
     output.mkdir(parents=True, exist_ok=True)
-    marker.write_text("PigLabel generated build artifacts\n", encoding="utf-8")
+    marker.write_text("PigChrono generated build artifacts\n", encoding="utf-8")
     if sys.platform == "win32":
         windows_icon(output / "app.ico")
+        windows_version_info(output / "version-info.txt", args.version)
     subprocess.run(command, check=True, cwd=ROOT)
-    bundle = output / "dist/PigLabel"
+    bundle = output / "dist/PigChrono"
     if args.deb:
-        make_deb(bundle, output / f"piglabel_{args.version}_amd64.deb", args.version)
+        make_deb(bundle, output / f"pigchrono_{args.version}_amd64.deb", args.version)
     print(f"Runtime folder: {bundle}")
     return 0
 

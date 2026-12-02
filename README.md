@@ -1,29 +1,39 @@
-# PigLabel
+# PigChrono
 
 中文 | [English](README.en.md)
 
-基于已有实例分割（SEG）的猪只姿态与行为**纯人工、离线桌面标注工具**。
-以个体和连续时间区间为中心，分别记录姿态与行为，适用于固定机位视频的切帧图像。
+PigChrono 是基于实例分割（SEG）的猪只姿态与行为时序标注工具。
+通过个体选择、双轨时间轴和连续区间编辑，完成固定机位视频帧序列的人工标注。
 
-![PigLabel 人工标注工作台（合成演示数据）](docs/images/workbench.png)
+![PigChrono 人工标注工作台（合成演示数据）](docs/images/workbench.png)
 
 ## 功能
 
 - 通过 SEG 轮廓点选个体；画布、右侧属性和双轨时间轴联动。
-- 姿态和行为独立：同一头猪可以同时“站立”和“饮水”，不创建组合类别。
-- 按连续区间标注，而不是逐帧重复点击；支持拖动区间两端或精确输入帧号。
-- 已有记录自动保存；撤销/重做也写入文件；冲突与保存失败有明确反馈。
-- 食槽、饮水器使用多边形 SEG；首帧标注后可显式同步到后续所有帧。
-- 自定义姿态/行为标签，要求中文名、英文名和定义，可指定目标类型。
-- 单个 JSON 保存整个片段的姿态、行为和旧版人工记录；允许未知主体/目标留空补充。
+- 姿态和行为独立标注，同一头猪可以同时“站立”和“饮水”。
+- 支持连续区间标注、时间轴端点拖动和精确帧号编辑。
+- 自动保存、撤销/重做与区间冲突检测。
+- 食槽、饮水器使用多边形 SEG，支持首帧标注后同步到所有帧。
+- 自定义姿态/行为标签，包含中文名、英文名、定义及目标类型。
+- 每个片段使用一个 JSON 保存姿态、行为与兼容记录，支持主体和目标留空。
 - 支持 0.25×–4× 播放、缩放平移、快捷键、关系箭头、PNG/JSON/CSV/JSONL 导出。
 - 基于 PySide6，提供 Windows `.exe` 和 Ubuntu `.deb` 构建脚本。
 
-## 快速开始
+## 下载与安装
+
+从 [GitHub Releases](https://github.com/Xpg74138/PigChrono/releases) 下载安装包：
+
+- Windows 10/11 x64：运行 `PigChrono-0.0.1-Windows-x64-Setup.exe`。
+- Ubuntu 22.04/24.04 amd64：运行 `sudo apt install ./pigchrono_0.0.1_amd64.deb`。
+
+安装后从应用菜单打开 PigChrono。安装包不要求另装 Python；Windows 版本暂未进行代码签名。
+校验值与版本说明一并放在 Releases 中。
+
+## 从源码运行
 
 ### 环境
 
-Python 3.11 或 3.12。运行依赖仅为 PySide6 和 Pillow；不需要 PyTorch、CUDA 或 FFmpeg。
+Python 3.11 或 3.12，运行依赖为 PySide6 和 Pillow。
 以下命令在仓库根目录执行。
 
 ```bash
@@ -46,25 +56,23 @@ python -m pip install -e .
 python annotate_desktop.py
 ```
 
-安装后也可使用 `piglabel` 或 `python -m annot_pipeline`。
-旧的 `python annotate_behaviors_manual.py` 启动命令仍可使用；不再提供模型模式入口。
+安装后也可使用 `pigchrono` 或 `python -m annot_pipeline` 启动。
 
 直接打开片段：
 
 ```bash
-piglabel --clip-dir "/path/to/frames"
-piglabel --config "/path/to/manual.json" --clip-dir "/path/to/frames"
+pigchrono --clip-dir "/path/to/frames"
+pigchrono --config "/path/to/manual.json" --clip-dir "/path/to/frames"
 ```
 
-### 无需真实数据的演示
+### 演示数据
+
+生成合成帧序列与分割标签：
 
 ```bash
 python scripts/create_demo.py --output workspace/demo/frames
-piglabel --clip-dir workspace/demo/frames
+pigchrono --clip-dir workspace/demo/frames
 ```
-
-演示脚本只生成合成图片和 SEG，不包含真实养殖场图像，也不预先填写行为答案。
-目录非空时脚本会拒绝覆盖。
 
 ## 输入要求
 
@@ -101,22 +109,21 @@ SEG 使用 LabelMe/X-AnyLabeling 风格的 `shapes`：
 ```
 
 - 猪只类别可在配置中指定；实例 ID 从 `group_id`、`id` 或 `track_id` 读取，支持 ID `0`。
-- 同一头猪跨帧必须使用一致的实例 ID；本工具不会修复跟踪漂移或身份交换。
+- 同一头猪跨帧必须使用一致的实例 ID。
 - 支持一个实例的多个分割区域。猪只 SEG 只读，设施同步不会覆盖猪只轮廓。
-- 设施类别为 `drinker` / `feeder`，同样要求稳定实例 ID 与多边形 SEG，不用 bbox 代替。
-- 若看不到猪只，请检查同名 JSON、类别名和实例 ID，而不只是确认图片存在。
+- 设施类别为 `drinker` / `feeder`，使用稳定实例 ID 与多边形 SEG。
 
 ## 标注流程
 
 1. 打开帧目录，在画布点选猪只。
 2. 选择“姿态”或“行为”，再选择标签。饮水/采食/攻击可选择目标，目标暂不明确时允许留空。
 3. 按 `[` 标起点，用空格播放或方向键定位终点。
-4. 按 `]` 或 Enter 结束并保存整段。新区间未结束时不会提前写成单帧。
+4. 按 `]` 或 Enter 结束并保存整段。
 5. 选中已有区间后，直接修改字段或起止帧；停止输入约 450ms 后自动校验保存。
-6. 在时间轴拖动区间端点，松开后保存；默认删除选中整段，而不是删除本帧全部标注。
+6. 在时间轴拖动端点可调整区间长度；按 Delete 删除选中区间。
 
 姿态、行为各有一条时间轴。同一头猪同一时刻最多一个姿态、一个明确发生的行为；
-两条轴相互独立。冲突时拒绝覆盖，不会自动移动相邻区间。
+两条轴相互独立，重叠区间会触发冲突提示并阻止保存。
 “明确未发生 / 无法判断”保留为独立判断，不等同于发生行为。
 
 ### 内置标签
@@ -135,24 +142,23 @@ SEG 使用 LabelMe/X-AnyLabeling 风格的 `shapes`：
 
 睡觉不等于躺卧，必须结合连续画面的休息证据判断。
 靠近饮水器、食槽或其他猪只，也不足以单独认定饮水、采食或攻击。
-内置定义见 [label_definitions.py](annot_pipeline/label_definitions.py) 与
-[annotations.py](annot_pipeline/annotations.py)；`Ctrl+L` 可查看定义和新增标签。
-新增标签保存在工作区 `label_catalog.json`，使用该标签的事件也携带定义快照。
+按 `Ctrl+L` 查看定义或新增标签。自定义标签保存在工作区 `label_catalog.json`，
+相应标注记录包含定义快照。
 
 ### 设施标注
 
 点击“首帧设施 SEG”，沿饮水器、食槽边界描绘多边形，确认类别和实例 ID 后保存，
-再显式同步到所有帧。仅在固定机位、相同分辨率、设施不移动时复用。
+再同步到所有帧。仅在固定机位、相同分辨率、设施不移动时复用。
 同步过程保留源文件备份及其他对象，不删除猪只分割；移动机位或更换分辨率后应重新标注。
 
 ### 保存与撤销
 
-- 已有区间：停止输入后自动保存；帧号在回车或离开输入框后提交；输入法组字时不打断。
+- 已有区间：停止输入后自动保存；帧号在回车或离开输入框后提交。
 - 新区间：必须通过“开始 → 结束保存”提交；取消不改文件。
-- 切换个体、片段、导出或关闭前先提交已有区间的修改。
+- 切换个体、片段、导出或关闭时，自动提交已有区间的修改。
 - 保存失败保留草稿，显示“重试保存”；可用 `Ctrl+S` 重试，或用撤销取消修改。
 - `Ctrl+Z` 在落盘前取消当前修改；落盘后撤销最近一次事务，`Ctrl+Shift+Z` 重做。
-- 历史只在当前片段当前会话有效，最多 100 步 / 约 64MiB；重启后不保留撤销历史。
+- 撤销历史仅在当前片段会话内有效，最多 100 步 / 约 64MiB。
 - 检测到其他程序修改同一 JSON 时阻止覆盖。避免在多个窗口同时编辑同一片段。
 - 设施批量同步拥有自己的确认与备份，不属于区间撤销历史。
 
@@ -197,9 +203,9 @@ Windows 与 Ubuntu 均使用 Ctrl。完整列表按 `F1` 查看。
 ```
 
 `fps` 是**保存图片序列的实际帧率**，不是播放倍速；例如 25 FPS 视频逐帧切图则设 25。
-已有标注中的帧率优先并锁定，以免帧号与时间不一致。界面不再显示 FPS 输入框。
+已有标注中的帧率优先并锁定，以保持帧号与时间一致。
 相对路径以配置向上找到的项目目录（含 `pyproject.toml`）为基准；找不到则以配置目录为基准。
-设施模板不存在时允许从空模板开始；[设施空模板](configs/facilities.example.json) 可供参考。
+设施配置参考 [configs/facilities.example.json](configs/facilities.example.json)。
 
 每个片段默认保存一个 `<帧目录名>__annotations.json`，位于帧目录同级，主要字段：
 
@@ -217,32 +223,32 @@ Windows 与 Ubuntu 均使用 Ctrl。完整列表按 `F1` 查看。
 数据格式与迁移说明见 [docs/data-format.md](docs/data-format.md)。
 
 旧版姿态/行为 CSV 可以直接读取；编辑保存后写入统一 JSON，原 CSV 不自动删除。
-缺失主体、目标或类别时保留空值，不凭旧名称推断答案。显式转换命令：
+缺失的主体、目标或类别保留为空，可在界面中补充。转换命令：
 
 ```bash
 python scripts/convert_annotations_json.py --frames-dir "/path/to/frames"
 ```
 
-默认保留所有源文件。高级 `--archive-csv` 依赖 Linux/GIO 回收站，不作为 Windows 工作流使用。
+转换默认保留源文件。`--archive-csv` 仅支持具有 GIO 回收站的 Linux 环境。
 
 ## 开发与项目结构
 
 ```text
 annot_pipeline/
-├── app.py                    # 唯一桌面启动流程
+├── app.py                    # 桌面应用入口
 ├── desktop.py                # 帧目录读取、SEG 解析、缓存与播放底层
 ├── manual_ui.py              # 人工数据、设施、可视化及导出服务
-├── workbench_ui.py           # 当前工作台、自动保存及快捷键
+├── workbench_ui.py           # 工作台、自动保存及快捷键
 ├── workbench_widgets.py      # 画布、双轨时间轴与属性编辑器
 ├── workbench_commands.py     # 原子区间命令、冲突校验和撤销历史
 ├── annotation_store.py       # 统一 JSON 与旧 CSV 读取
 ├── label_catalog.py          # 自定义标签与定义校验
 └── resources/                # 图标、字体及字体许可证
-configs/                      # 可公开的空配置示例
+configs/                      # 配置示例
 docs/                         # 数据格式与维护说明
-scripts/                      # 合成演示、转换、构建、干净源码导出
-tests/                        # 临时数据与离线回归测试
-packaging/                    # Ubuntu 桌面入口
+scripts/                      # 演示、转换、构建与源码归档
+tests/                        # 回归测试
+packaging/                    # Windows 安装脚本与 Ubuntu 桌面入口
 ```
 
 ```bash
@@ -252,13 +258,12 @@ python -m ruff format --check annot_pipeline scripts tests
 python -m pytest
 ```
 
-CI 配置覆盖 Ubuntu/Windows、Python 3.11/3.12。本地已验证 Linux；
-添加 CI 不等于已完成 Windows 实机、各桌面环境与高 DPI 的验收。
-更多约束见 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [架构说明](docs/architecture.md)。
+无显示环境下可设置 `QT_QPA_PLATFORM=offscreen` 运行测试。
+贡献指南见 [CONTRIBUTING.md](CONTRIBUTING.md)，模块职责见 [架构说明](docs/architecture.md)。
 
 ## 桌面打包
 
-安装构建依赖，然后**在目标系统上**构建；不提供 Linux → Windows 交叉编译：
+在目标操作系统上安装构建依赖并运行：
 
 ```bash
 python -m pip install -e ".[desktop-build]"
@@ -268,26 +273,13 @@ python scripts/build_desktop.py --deb
 python scripts/build_desktop.py
 ```
 
-默认产物在 `build/desktop/`：Windows 的 `dist/PigLabel/PigLabel.exe` 需连同整个同名目录分发；
-Ubuntu 为 `piglabel_0.2.0_amd64.deb`。打包文件放 GitHub Releases，不放进源码历史。
-安装版配置写到用户可写目录；桌面启动器不引用开发机绝对路径。
+默认产物在 `build/desktop/`：Windows 的 `dist/PigChrono/` 是完整运行目录，
+安装程序再用 Inno Setup 编译 `packaging/windows.iss`；Ubuntu 产物为 `pigchrono_0.0.1_amd64.deb`。
 
-## 发布到 GitHub
-
-本地可能还保留 `workspace/`、`models/`、`third_party/`、`reports/`、旧安装包和设备配置。
-它们不会被自动删除，已加入 `.gitignore`；**不要直接上传整个工作目录**。
-可使用白名单导出一份不含本地数据的干净源码：
-
-```bash
-python scripts/export_source.py --list
-python scripts/export_source.py --output /path/to/piglabel-source.zip
-```
-
-先检查导出清单，再将解压后的 `piglabel/` 目录作为 Git 仓库上传。
-导出只包含代码、测试、文档、空配置、图标与许可证，不收集工作区、图片标注、权重或历史报告。
-已有归档不会被覆盖。不在此仓库中执行上传、推送或创建远程仓库。
+[发布工作流](.github/workflows/release.yml) 支持 `v*` 标签、`release/v*` 分支和手动触发，
+完成双平台测试与安装检查后发布安装包及 `SHA256SUMS.txt`。
 
 ## 许可
 
-代码采用 [MIT License](LICENSE)。随附 Noto 字体保留其[原始许可证](annot_pipeline/resources/fonts/LICENSE.Noto.txt)，
-不因项目使用 MIT 而改变；PySide6、Pillow 等依赖遵守各自许可证。
+代码采用 [MIT License](LICENSE)。Noto 字体使用其[原始许可证](annot_pipeline/resources/fonts/LICENSE.Noto.txt)，
+PySide6、Pillow 等依赖遵守各自许可证。

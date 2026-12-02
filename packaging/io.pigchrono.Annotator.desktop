@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=PigChrono
+Name[zh_CN]=猪行为时序标注工作台
+Comment=SEG-based posture and relation annotation
+Exec=/opt/pigchrono/PigChrono
+Icon=io.pigchrono.Annotator
+Terminal=false
+Categories=Science;Graphics;
+StartupNotify=true
+StartupWMClass=io.pigchrono.Annotator

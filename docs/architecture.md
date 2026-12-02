@@ -2,7 +2,7 @@
 
 ## 运行路径
 
-`piglabel` / `python -m annot_pipeline` / `annotate_desktop.py` 均进入 `app.main()`，
+`pigchrono` / `python -m annot_pipeline` / `annotate_desktop.py` 均进入 `app.main()`，
 创建 `ManualWorkbenchWindow`，没有模型模式、推理线程池或网络客户端。
 
 当前界面与底层采用三层复用，避免重写已经验证的数据读取和播放逻辑：

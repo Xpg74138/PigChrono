@@ -50,7 +50,7 @@ def test_source_manifest_excludes_datasets_weights_machine_config_and_caches(tmp
         "tests/private__annotations.json",
         "annot_pipeline/__pycache__/app.pyc",
         ".env",
-        "build/PigLabel.exe",
+        "build/PigChrono.exe",
     ):
         path = tmp_path / name
         path.parent.mkdir(parents=True, exist_ok=True)

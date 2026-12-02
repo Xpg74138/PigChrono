@@ -1,29 +1,38 @@
-# PigLabel
+# PigChrono
 
 [中文](README.md) | English
 
-An **offline, manual desktop annotator** for pig posture and behaviour intervals,
-grounded in existing instance segmentation (SEG). Designed for frame sequences
-extracted from fixed-camera videos.
+PigChrono is a desktop tool for temporal annotation of pig posture and behaviour,
+grounded in instance segmentation (SEG). Select individuals and edit continuous
+intervals on a two-lane timeline using frame sequences from fixed-camera videos.
 
-![PigLabel manual workbench with synthetic demo data](docs/images/workbench.png)
+![PigChrono manual workbench with synthetic demo data](docs/images/workbench.png)
 
 ## Features
 
 - Select an animal through its SEG; synchronized canvas, inspector and two-lane timeline.
-- Independent posture and behaviour: standing and drinking can coexist without a combined class.
+- Independent posture and behaviour: standing and drinking can coexist.
 - Continuous intervals, draggable endpoints and precise frame-number editing.
 - Autosave for existing records, persistent undo/redo transactions and conflict detection.
-- Polygon SEG for drinkers/feeders; explicitly propagate fixed facilities from the first frame.
+- Polygon SEG for drinkers/feeders, with propagation from the first frame to all frames.
 - Custom labels with Chinese name, English name, definition and optional target class.
 - One JSON document per clip, including nullable legacy annotations.
 - 0.25×–4× playback, zoom/pan, keyboard shortcuts, relation arrows and PNG/JSON/CSV/JSONL export.
 - PySide6 UI with native-platform Windows `.exe` and Ubuntu `.deb` build scripts.
 
-## Installation
+## Download and install
 
-Use Python 3.11 or 3.12. Runtime dependencies are PySide6 and Pillow only.
-PyTorch, CUDA and FFmpeg are not required by the application. Run from the repository root:
+Download native installers from [GitHub Releases](https://github.com/Xpg74138/PigChrono/releases):
+
+- Windows 10/11 x64: run `PigChrono-0.0.1-Windows-x64-Setup.exe`.
+- Ubuntu 22.04/24.04 amd64: run `sudo apt install ./pigchrono_0.0.1_amd64.deb`.
+
+Launch PigChrono from the application menu. Python is bundled. Windows installers
+are not code-signed. Release notes and SHA-256 checksums accompany the downloads.
+
+## Run from source
+
+Use Python 3.11 or 3.12 with PySide6 and Pillow. Run from the repository root:
 
 ```bash
 python -m venv .venv
@@ -45,24 +54,23 @@ python -m pip install -e .
 python annotate_desktop.py
 ```
 
-After installation, `piglabel` and `python -m annot_pipeline` also launch the app.
-`python annotate_behaviors_manual.py` remains a compatibility launcher.
-There is no model mode.
+After installation, `pigchrono` and `python -m annot_pipeline` also launch the app.
+
+Open a clip directly:
 
 ```bash
-piglabel --clip-dir "/path/to/frames"
-piglabel --config "/path/to/manual.json" --clip-dir "/path/to/frames"
+pigchrono --clip-dir "/path/to/frames"
+pigchrono --config "/path/to/manual.json" --clip-dir "/path/to/frames"
 ```
 
-### Synthetic demo
+### Demo data
+
+Generate synthetic frames and segmentation labels:
 
 ```bash
 python scripts/create_demo.py --output workspace/demo/frames
-piglabel --clip-dir workspace/demo/frames
+pigchrono --clip-dir workspace/demo/frames
 ```
-
-The demo creates synthetic frames and SEG only, with no private farm images or
-prefilled behaviour answers. It refuses to overwrite a non-empty directory.
 
 ## Input data
 
@@ -98,10 +106,9 @@ use zero-padded numbers. The application opens extracted frames, not video files
 
 - Configure accepted pig class names using `annotation.pig_labels`.
 - IDs come from `group_id`, `id`, or `track_id`; ID `0` is supported.
-- The same pig must have a persistent ID across frames. Identity switches are not repaired.
+- The same pig must have a persistent ID across frames.
 - Multiple polygon parts per instance are supported. Pig SEG is read-only.
-- Facilities use classes `drinker` / `feeder`, persistent IDs and polygon SEG—not bounding boxes.
-- Missing objects usually mean missing/mismatched JSON, class names or IDs.
+- Facilities use classes `drinker` / `feeder`, persistent IDs and polygon SEG.
 
 ## Annotation workflow
 
@@ -112,12 +119,11 @@ use zero-padded numbers. The application opens extracted frames, not video files
 4. Press `]` or Enter to finish and save the entire interval.
 5. For existing records, edit fields or frame bounds directly. Changes are validated
    and saved approximately 450ms after input settles.
-6. Drag timeline endpoints and release to save. Deletion defaults to the selected
-   whole interval, not every annotation on the current frame.
+6. Drag timeline endpoints to adjust the interval. Press Delete to remove the selected interval.
 
 Each pig has a posture lane and a behaviour lane. At most one posture and one
 present behaviour may occupy a frame for that pig. The lanes are independent.
-Conflicting writes are rejected; neighbouring intervals are never shifted or overwritten.
+Overlapping intervals trigger a conflict warning and block saving.
 Absent/unknown judgements remain distinct from present behaviours.
 
 ### Built-in labels
@@ -135,29 +141,26 @@ Absent/unknown judgements remain distinct from present behaviours.
 | Behaviour | Sleeping | `sleeping` | None |
 
 Lying alone does not prove sleeping. Proximity alone does not prove drinking,
-feeding or aggression. Definitions live in [label_definitions.py](annot_pipeline/label_definitions.py)
-and [annotations.py](annot_pipeline/annotations.py). Use `Ctrl+L` to inspect or add labels.
+feeding or aggression. Use `Ctrl+L` to inspect definitions or add labels.
 Custom labels are stored in the workspace's `label_catalog.json`; saved events carry
-a definition snapshot so copied annotations remain interpretable.
+a definition snapshot.
 
 ### Facilities
 
 Draw polygon SEG around each drinker/feeder in the first frame, confirm its class
-and ID, then explicitly propagate to all frames. Reuse only for a fixed camera,
+and ID, then propagate to all frames. Reuse only for a fixed camera,
 matching resolution and stationary facilities. Synchronization preserves pig shapes
 and creates source backups. A changed camera/resolution requires updated facility SEG.
 
 ### Saving and recovery
 
-- Existing intervals autosave after input settles. Numeric bounds commit on Enter/focus loss;
-  IME composition is not interrupted.
+- Existing intervals autosave after input settles. Numeric bounds commit on Enter/focus loss.
 - New ranges require Start → Finish/save. Cancelling does not write data.
 - Existing edits are flushed before changing subjects/clips, exporting or closing.
 - A failed write retains the draft and exposes Retry; `Ctrl+S` retries saving.
 - `Ctrl+Z` cancels a pending edit or undoes the last saved transaction;
   `Ctrl+Shift+Z` redoes a saved transaction. Undo/redo also write to disk.
-- History is per clip/session, bounded to 100 transactions / approximately 64MiB,
-  and is not restored after restarting.
+- Undo history is limited to the current clip/session and 100 transactions / approximately 64MiB.
 - External modification of the annotation JSON blocks overwrites. Avoid simultaneous editors.
 - Facility propagation has separate confirmation/backups and is not part of interval undo history.
 
@@ -202,10 +205,10 @@ See [configs/manual.example.json](configs/manual.example.json):
 ```
 
 FPS means the actual saved-image sampling rate, not playback speed. Existing annotation
-metadata takes precedence and locks FPS to preserve frame/time alignment. No FPS input
-is shown in the UI. Relative paths resolve against the nearest project directory with
+metadata takes precedence and locks FPS to preserve frame/time alignment.
+Relative paths resolve against the nearest project directory with
 `pyproject.toml`, or the configuration directory if none exists.
-Missing facility templates are allowed; an [empty example](configs/facilities.example.json) is provided.
+See [configs/facilities.example.json](configs/facilities.example.json) for facility configuration.
 
 One `<frame-directory>__annotations.json` stores `postures`, `relations`,
 `legacy_behaviors` and `manual_corrections` using schema `pig-annotations/1.0`.
@@ -221,13 +224,12 @@ the original CSV files are not automatically removed. Missing fields remain null
 python scripts/convert_annotations_json.py --frames-dir "/path/to/frames"
 ```
 
-Default conversion preserves all source files. Advanced `--archive-csv` requires
-Linux/GIO trash and is not part of the Windows workflow.
+Conversion preserves source files by default. `--archive-csv` is supported only on Linux with GIO trash.
 
 ## Development
 
-The package separates app startup, frame/SEG playback, manual data services,
-the current workbench, atomic commands/history, document storage and label definitions.
+The package separates app startup, frame/SEG playback, annotation services,
+the workbench, atomic commands/history, document storage and label definitions.
 See [architecture](docs/architecture.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ```bash
@@ -237,12 +239,11 @@ python -m ruff format --check annot_pipeline scripts tests
 python -m pytest
 ```
 
-Use `QT_QPA_PLATFORM=offscreen` without a display. CI is configured for Windows/Ubuntu
-with Python 3.11/3.12. Local Linux test results do not replace Windows/high-DPI acceptance testing.
+Use `QT_QPA_PLATFORM=offscreen` when running tests without a display.
 
 ## Desktop builds
 
-Build on the target OS; Linux-to-Windows cross-compilation is not provided:
+Install build dependencies and run on the target operating system:
 
 ```bash
 python -m pip install -e ".[desktop-build]"
@@ -250,26 +251,13 @@ python scripts/build_desktop.py --deb   # Ubuntu amd64
 python scripts/build_desktop.py         # Windows
 ```
 
-Output: `build/desktop/`. Distribute `dist/PigLabel/PigLabel.exe` with its entire
-directory, not the executable alone. Ubuntu output is `piglabel_0.2.0_amd64.deb`.
-Publish binaries through GitHub Releases. Installed configuration lives in user-writable
-locations; desktop launchers do not reference developer-machine paths.
+Output: `build/desktop/`. Windows produces a complete `dist/PigChrono/` runtime
+directory; compile `packaging/windows.iss` with Inno Setup to create the installer.
+Ubuntu output is `pigchrono_0.0.1_amd64.deb`.
 
-## Publishing clean source
-
-Local `workspace/`, weights, research checkouts, reports, credentials, machine-specific
-facility templates and build artifacts are ignored, not deleted. Do not upload the
-entire working directory. Export an allowlisted source archive instead:
-
-```bash
-python scripts/export_source.py --list
-python scripts/export_source.py --output /path/to/piglabel-source.zip
-```
-
-Inspect the manifest and initialize your Git repository from the extracted `piglabel/`
-directory. Only source, tests, documentation, empty examples, icons, fonts and licenses
-are included. Existing archives are never overwritten. No remote repository is created
-and no push/upload is performed by these scripts.
+The [release workflow](.github/workflows/release.yml) supports `v*` tags,
+`release/v*` branches and manual dispatch. Installers and `SHA256SUMS.txt` are
+published after tests and installation checks pass on both platforms.
 
 ## License
 

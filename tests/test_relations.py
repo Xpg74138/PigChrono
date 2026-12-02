@@ -107,6 +107,20 @@ def test_graph_preserves_positive_negative_unknown_and_missing(tmp_path, context
     assert graph["unresolved_annotations"] == ["missing"]
 
 
+def test_atomic_text_preserves_newlines_with_windows_translation_default(tmp_path, monkeypatch):
+    original = data.tempfile.NamedTemporaryFile
+
+    def windows_default(*args, **kwargs):
+        kwargs.setdefault("newline", "\r\n")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(data.tempfile, "NamedTemporaryFile", windows_default)
+    text = "中文备注\n第二行\r\n第三行\n"
+    path = tmp_path / "notes.txt"
+    data.atomic_text(path, text)
+    assert path.read_bytes() == text.encode("utf-8")
+
+
 def test_csv_roundtrip_and_frame_validation(tmp_path):
     row = event(fps="25", start_frame="1", end_frame="26", notes="中文,换行\n备注")
     path = tmp_path / "postures.csv"

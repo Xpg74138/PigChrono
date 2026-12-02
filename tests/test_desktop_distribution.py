@@ -1,11 +1,36 @@
 import json
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
 
 from annot_pipeline import desktop_resources
+
+
+def test_release_version_and_windows_metadata_are_consistent(tmp_path, capsys):
+    from annot_pipeline import __version__, app
+    from scripts import build_desktop
+
+    root = Path(__file__).resolve().parents[1]
+    project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    assert project["version"] == build_desktop.VERSION == __version__
+    assert project["name"] == "pigchrono" and "pigchrono" in project["scripts"]
+    with pytest.raises(SystemExit) as result:
+        app.main(["--version"])
+    assert result.value.code == 0 and f"PigChrono {__version__}" in capsys.readouterr().out
+    version_file = tmp_path / "version-info.txt"
+    build_desktop.windows_version_info(version_file, __version__)
+    numbers = tuple(int(part) for part in __version__.split(".")) + (0,)
+    assert f"filevers={numbers!r}" in version_file.read_text(encoding="utf-8")
+
+
+def test_windows_installer_recipe_keeps_external_annotations_outside_uninstall():
+    root = Path(__file__).resolve().parents[1]
+    text = (root / "packaging/windows.iss").read_text(encoding="utf-8")
+    assert "PrivilegesRequired=lowest" in text and "recursesubdirs" in text
+    assert "UninstallDelete" not in text and "{#BundleDir}" in text
 
 
 def test_default_config_in_checkout_works_from_unrelated_cwd(tmp_path, monkeypatch):
@@ -34,9 +59,9 @@ def test_distribution_resources_have_fonts_license_and_portable_desktop_icon():
     assert (resources / "app.svg").is_file()
     assert len(list((resources / "fonts").glob("*.otf"))) == 2
     assert "SIL" in (resources / "fonts/LICENSE.Noto.txt").read_text()
-    launcher = resources.parents[1] / "packaging/io.piglabel.Annotator.desktop"
+    launcher = resources.parents[1] / "packaging/io.pigchrono.Annotator.desktop"
     text = launcher.read_text()
-    assert "Icon=io.piglabel.Annotator" in text
+    assert "Icon=io.pigchrono.Annotator" in text
     assert "/home/" not in text and "/data/" not in text
 
 

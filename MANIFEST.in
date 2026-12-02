@@ -1,4 +1,4 @@
 include README.md README.en.md LICENSE CONTRIBUTING.md
 recursive-include configs *.example.json
-recursive-include packaging *.desktop
+recursive-include packaging *.desktop *.iss
 recursive-include annot_pipeline/resources *.svg *.otf *.txt

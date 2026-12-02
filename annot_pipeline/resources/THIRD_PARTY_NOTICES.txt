@@ -1,0 +1,17 @@
+PigChrono
+
+The application source is licensed under MIT; see licenses/LICENSE in the runtime.
+Bundled components, including Python, Qt/PySide6, shiboken6 and Pillow, retain their
+own copyright notices and license terms. Distribution metadata and available
+upstream license texts for the Qt bindings and Pillow are shipped alongside the
+runtime in their *.dist-info directories. Font licenses are under resources/fonts.
+
+Qt/PySide6 are dynamically linked shared libraries. Their compatible replacements
+can be placed in the corresponding runtime library directories; the application
+does not require a modified or statically linked Qt build.
+
+Upstream projects:
+https://www.python.org/
+https://code.qt.io/cgit/qt/
+https://code.qt.io/cgit/pyside/pyside-setup.git/
+https://github.com/python-pillow/Pillow
