@@ -1,8 +1,10 @@
+import hashlib
 import json
 import subprocess
 import sys
 import tomllib
 from pathlib import Path
+from textwrap import dedent
 
 import pytest
 
@@ -31,6 +33,42 @@ def test_windows_installer_recipe_keeps_external_annotations_outside_uninstall()
     text = (root / "packaging/windows.iss").read_text(encoding="utf-8")
     assert "PrivilegesRequired=lowest" in text and "recursesubdirs" in text
     assert "UninstallDelete" not in text and "{#BundleDir}" in text
+
+
+def test_release_publish_configures_python_before_checksum_step():
+    root = Path(__file__).resolve().parents[1]
+    workflow = (root / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    publish = workflow.split("\n  publish:\n", 1)[1]
+    setup = publish.split("      - name: Verify assets and create checksums\n", 1)[0]
+    assert "uses: actions/setup-python@v5" in setup
+    assert "python-version: '3.11'" in setup
+
+
+@pytest.mark.parametrize("assets_state", ["complete", "missing", "too_small"])
+def test_release_checksum_step_validates_installers(tmp_path, monkeypatch, assets_state):
+    root = Path(__file__).resolve().parents[1]
+    workflow = (root / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    step = workflow.split("      - name: Verify assets and create checksums\n", 1)[1]
+    code = dedent(step.split("        run: |\n", 1)[1].split("\n      - name:", 1)[0])
+    assets = tmp_path / "release-assets"
+    assets.mkdir()
+    names = ["PigChrono-0.0.1-Windows-x64-Setup.exe", "pigchrono_0.0.1_amd64.deb"]
+    payload = b"synthetic installer data\x00" * 50000
+    (assets / names[0]).write_bytes(payload)
+    if assets_state != "missing":
+        (assets / names[1]).write_bytes(b"short" if assets_state == "too_small" else payload)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("RELEASE_VERSION", "0.0.1")
+    if assets_state != "complete":
+        with pytest.raises(AssertionError):
+            exec(compile(code, "release-checksums", "exec"), {})
+        assert not (assets / "SHA256SUMS.txt").exists()
+        return
+    exec(compile(code, "release-checksums", "exec"), {})
+    digest = hashlib.sha256(payload).hexdigest()
+    assert (assets / "SHA256SUMS.txt").read_text(encoding="utf-8") == "".join(
+        f"{digest}  {name}\n" for name in names
+    )
 
 
 def test_default_config_in_checkout_works_from_unrelated_cwd(tmp_path, monkeypatch):
