@@ -28,6 +28,7 @@ __pycache__/
 htmlcov/
 coverage.xml
 .venv/
+.venv-gaze/
 venv/
 .env
 .env.*
@@ -48,3 +49,4 @@ Thumbs.db
 *__manual_corrections.json
 *__scene_graphs.jsonl
 *__relations.png
+*__gaze/

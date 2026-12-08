@@ -40,6 +40,12 @@ def main(argv: list[str] | None = None) -> None:
             error = window.annotation_load_error
             if args.clip_dir and not window.frames:
                 error = error or "No frames loaded"
+            gaze_result = None
+            if getattr(sys, "frozen", False):
+                try:
+                    gaze_result = window.gaze.check_bundled_installation()
+                except (OSError, RuntimeError, ValueError) as exc:
+                    error = error or str(exc)
             result = json.dumps(
                 {
                     "ok": not bool(error),
@@ -47,6 +53,7 @@ def main(argv: list[str] | None = None) -> None:
                     "frames": len(window.frames),
                     "mode": "manual",
                     "version": __version__,
+                    "gaze": gaze_result,
                 }
             )
             if args.smoke_test_output:

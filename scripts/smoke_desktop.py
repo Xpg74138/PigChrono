@@ -50,7 +50,7 @@ def smoke_desktop(program: Path) -> dict:
             env={**os.environ, "QT_QPA_PLATFORM": "offscreen"},
             text=True,
             capture_output=True,
-            timeout=60,
+            timeout=150,
         )
         if process.returncode or not result_path.is_file():
             raise RuntimeError(
@@ -60,6 +60,8 @@ def smoke_desktop(program: Path) -> dict:
         result = json.loads(result_path.read_text(encoding="utf-8"))
         if not result.get("ok") or result.get("frames") != 12 or result.get("version") != version:
             raise RuntimeError(f"Unexpected application smoke result: {result}")
+        if not (result.get("gaze") or {}).get("ok"):
+            raise RuntimeError(f"Installed gaze backend check missing: {result}")
         return result
 
 
@@ -68,6 +70,9 @@ def main(argv=None):
     parser.add_argument("--program", required=True, type=Path)
     args = parser.parse_args(argv)
     print(json.dumps(smoke_desktop(args.program), ensure_ascii=False))
+    from scripts.build_gaze import runtime_name, smoke_runtime
+
+    smoke_runtime(args.program.resolve().parent / "gaze-runtime" / runtime_name())
 
 
 if __name__ == "__main__":

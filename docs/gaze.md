@@ -1,0 +1,156 @@
+# 眼动采集 / Gaze recording
+
+PigChrono 可在人工标注时记录标注者的屏幕注视轨迹，关联实际显示帧、当前主体、标签和标注版本。
+完整安装包内置眼动后端和公开模型。摄像头仅在明确同意并点击连接后启用；不保存人脸视频，不上传数据。
+
+## 安装版
+
+使用包含眼动组件的 `.exe` / `.deb` 安装包，不需要安装 Python、配置环境路径或首次下载模型。
+“眼动”面板显示“内置眼动后端”，连接时自动启动私有后台进程；普通标注不会加载眼动模型。
+后端缺失或损坏时请重新安装完整软件包，人工标注和已有轨迹回放仍可使用。
+早期不含眼动组件的安装包需要更换为完整构建；已有安装不会自动更新。
+
+## 源码开发环境
+
+眼动后端使用独立 Python 3.11/3.12 环境。以下命令在单独的环境中安装 GazeFollower：
+
+```bash
+python -m venv .venv-gaze
+```
+
+Ubuntu：
+
+```bash
+.venv-gaze/bin/python -m pip install "setuptools<81" "gazefollower @ https://github.com/GanchengZhu/GazeFollower/archive/68b89c87aa4bd789158127718184cf3a6a425d33.zip"
+```
+
+Windows PowerShell：
+
+```powershell
+.\.venv-gaze\Scripts\python.exe -m pip install "setuptools<81" "gazefollower @ https://github.com/GanchengZhu/GazeFollower/archive/68b89c87aa4bd789158127718184cf3a6a425d33.zip"
+```
+
+源码运行时优先自动使用 `build/desktop/dist/PigChrono/gaze-runtime/` 或
+`build/gaze/dist/PigChronoGaze/` 中已构建的后端，再使用 `.venv-gaze`。
+没有内置构建时，开发界面允许选择对应 Python 可执行文件，而不是虚拟环境文件夹。
+依赖仅在开发安装和构建时需要网络，采集和回放均在本机进行。
+
+## 采集
+
+1. 打开帧目录，点击顶部“眼动”或按 `Ctrl+Shift+G`。
+2. 选择摄像头编号和标注显示器，填写匿名标注者编号。
+3. 勾选本机采集同意项，点击“连接摄像头”；预览中检查面部和双眼。
+4. 点击“九点校准”，保持坐姿和摄像头位置稳定，依次注视圆点。按 Esc 可取消。
+5. 点击“独立五点验证”。验证点不同于校准点；验证通过后可开始记录。
+6. 点击“开始记录”并正常观看、播放、暂停和标注。默认不显示注视点，以减少反馈干扰。
+7. 通过眼动面板暂停、继续或结束记录。结束时等待在途样本；断开摄像头会释放设备。
+
+关闭眼动面板会断开摄像头；开始记录时面板只是隐藏，可再次打开操作。
+切换片段前先结束记录。应用退出或设备断开时保留已写入数据，并标记尾部同步状态。
+
+同一显示器内的窗口移动、画布缩放和平移会更新坐标变换。
+显示器分辨率、系统缩放变化或跨显示器移动后，应重新连接、校准和验证。
+更换标注者、改变摄像头或明显移动头部后也应重新校准。
+
+## 质量与时间
+
+- 每点先稳定注视 0.8 秒，再采样 1.5 秒；每个校准/验证点至少需要 8 个有效样本。
+- 独立验证有效率至少为 70%。默认中位误差不超过屏幕对角线的 3%，P95 不超过 6%；门限可配置。
+- 校准拟合误差不是独立验证误差。门限用于数据质量筛选，不代表对实际精度的保证。
+- 采样使用摄像头读取后的软件单调时间戳，另外保留 UTC、推理完成和主进程接收时间。
+- 图像绘制完成记录是呈现时间的近似，不是显示器扫描输出或硬件曝光时间。
+- 样本按采集时间匹配显示记录，不按推理返回时的当前帧匹配。
+- 屏幕坐标为显示器内归一化坐标，投影时转成 Qt 逻辑坐标，再还原到原图像素。
+- 保留追踪失败、画布外、界面、非活动窗口及无法同步等状态；不将无效点替换为 `(0, 0)`。
+- 不为跳过的显示帧补造眼动；重复观看和暂停观察保留真实观察时间。
+- 摄像头请求 30 FPS，实际采样率受设备和推理速度影响，应从记录时间戳测量。
+
+普通摄像头轨迹是带误差的标注者视觉线索，不是精确的行为区域真值。
+当前版本不自动判定注视/扫视事件，不推断注视点属于哪头猪，也不生成训练热力图。
+
+## 文件
+
+数据保存在帧目录同级的 `<帧目录名>__gaze/<会话 ID>/`：
+
+| 文件 | 内容 |
+| --- | --- |
+| `session.json` | 匿名标注者、后端/模型版本、显示器、独立验证结果、采集窗口和完成状态 |
+| `samples.jsonl` | 原始模型坐标、校准坐标、原图坐标、采样序号、时间戳、追踪及投影状态 |
+| `events.jsonl` | 实际显示帧及变换、任务上下文、区间操作、标注版本快照、撤销/重做及采样缺口 |
+
+不改动原图和 SEG，不改变原有 `__annotations.json` 结构。
+通过事件 ID、标注操作 ID 和标注内容 SHA-256 关联两个数据流；没有产生标注时也可独立记录观察。
+每次保存只保留真实成功的标注版本，便于在后续修改标签后追溯当时的判断。
+后台写入队列溢出或磁盘错误会明确停止采集，不影响人工标注。
+
+记录中的 `tail_complete=false` 表示退出、断开或超时前未确认所有在途样本已收到。
+崩溃时 `session.json` 可能仍是 `recording`；应视为未完整结束的会话。
+JSONL 每行独立存储，回放可忽略崩溃产生的不完整行；正式分析前应先检查数据完整性。
+眼动目录包含研究数据，不应随代码提交或公开上传。
+
+## 回放
+
+打开原片段后，在“眼动”中点击“回放记录”，选择会话的 `session.json`。
+回放使用独立画布，支持拖动观察时间及播放轨迹，不改变主窗口帧位置或已有标注。
+橙色轨迹显示当前帧最近一秒的有效图像内样本；并非已经识别的注视事件。
+大记录仅预览前 50 万个图像内样本并明确提示，原始记录不会被截断。
+
+## 授权
+
+眼动适配代码属于 PigChrono；完整桌面安装包随附独立的 GazeFollower 第三方运行组件和公开 7M 模型。
+GazeFollower 声明使用 [CC BY-NC-SA 4.0](https://github.com/GanchengZhu/GazeFollower#license-information)，
+不因本项目采用 MIT 而改变。使用或再分发前须确认署名、非商业及相同方式共享等要求，
+并核对具体代码与模型的授权范围。
+不包含需申请的私有 32M 模型。原始第三方代码及模型未修改，固定上游提交为
+`68b89c87aa4bd789158127718184cf3a6a425d33`。
+安装器声明见 [INSTALLER-NOTICES.txt](../packaging/INSTALLER-NOTICES.txt)；
+完整上游许可证保存在安装目录 `gaze-runtime/_internal/gazefollower-1.1.1.dist-info/licenses/`。
+
+## 构建
+
+在目标 Windows / Ubuntu 系统执行：
+
+```bash
+python -m pip install -e ".[desktop-build]"
+python scripts/build_desktop.py          # Windows runtime + Inno Setup
+python scripts/build_desktop.py --deb    # Ubuntu amd64
+```
+
+默认自动建立隔离构建环境并安装 `packaging/gaze-requirements.txt`。
+也可用 `--gaze-python /path/to/python` 复用已安装这些依赖的开发环境。
+只有冻结后的后端被打入安装包，不复制虚拟环境的绝对路径。
+构建检查及安装检查均加载两个模型并在公开示例图片上推理，不打开摄像头。
+可单独运行 `gaze-runtime/PigChronoGaze --self-test`（Windows 为 `.exe`）检查安装完整性。
+
+## English
+
+Full desktop installers bundle a private gaze runtime and public models; no Python setup
+or first-use model download is needed. Open **Gaze** (`Ctrl+Shift+G`), select a camera
+and a display, and enter an anonymous participant ID. Explicit consent
+is required before opening the camera. Complete nine-point calibration and independent
+five-point validation, then start recording while annotating normally.
+
+The held-out validation requires at least eight valid samples at each point, at least 70%
+valid samples overall, a median error within the configured screen-diagonal percentage,
+and P95 within twice that threshold. Default limits are 3% and 6%. These are quality gates,
+not guarantees of accuracy. Recalibrate after changing participants, camera/head position,
+display configuration or monitor.
+
+Samples are aligned to the canvas view at software capture time, including zoom, pan,
+playback speed, pauses, repeated viewing and annotation context. Invalid/outside/occluded
+gaze is retained with explicit flags, never clamped into an image or replaced by `(0, 0)`.
+Rendering timestamps approximate presentation; they are not hardware exposure/scanout timestamps.
+
+Sessions are stored beside frames under `<clip>__gaze/<session-id>/` as `session.json`,
+`samples.jsonl` and `events.jsonl`. Annotation revisions and IDs link gaze to labels without
+changing source images, SEG or the annotation JSON schema. No face video is saved or uploaded.
+Queue/disk failures stop recording visibly; `tail_complete=false` signals an unconfirmed tail.
+
+**Replay** opens `session.json` for the currently loaded clip in a separate canvas. Preview
+is limited to 500,000 in-image samples with an explicit notice; source records remain intact.
+Fixation classification, instance attribution and training heatmaps are not part of this phase.
+
+The bundled GazeFollower backend and public 7M model retain their own CC BY-NC-SA 4.0
+terms and are not relicensed as MIT. No private 32M model is included. Review their
+authorization before use or redistribution. Source developers may build the private
+runtime or use a separate Python environment; installers never require that setup.

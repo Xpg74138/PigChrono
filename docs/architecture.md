@@ -3,12 +3,14 @@
 ## 运行路径
 
 `pigchrono` / `python -m annot_pipeline` / `annotate_desktop.py` 均进入 `app.main()`，
-创建 `ManualWorkbenchWindow`，没有模型模式、推理线程池或网络客户端。
+创建 `ManualWorkbenchWindow`，姿态与行为均由人工标注。
+可选眼动通过独立进程运行本机摄像头和第三方模型，不参与行为判断。
 
 当前界面与底层采用三层复用，避免重写已经验证的数据读取和播放逻辑：
 
 ```text
 ManualWorkbenchWindow
+├── GazeWorkbenchMixin         可选眼动会话与操作记录
 ├── WorkbenchMixin             当前画布工作台、键盘交互、450ms 自动保存
 └── ManualRelationAnnotatorWindow
     └── BehaviorAnnotatorWindow 帧读取、SEG 解析、播放时钟和异步图片缓存
@@ -32,6 +34,8 @@ ManualWorkbenchWindow
 | `label_catalog.py`, `label_definitions.py` | 内置与自定义词表、定义校验 |
 | `facility_labels.py`, `facilities_ui.py` | 多边形设施标注、显式传播及源文件备份 |
 | `relation_visualization.py`, `timeline_model.py` | 只根据已保存标注构建图与时间轴，不推断事实 |
+| `gaze_data.py`, `gaze_integration.py` | 眼动时空对齐、独立 JSONL 存储、会话及操作关联 |
+| `gaze_ui.py`, `gaze_worker.py`, `gaze_runtime.py` | 校准/验证/回放、独立后端与内置运行路径 |
 
 ## 写入边界
 
@@ -45,6 +49,16 @@ ManualWorkbenchWindow
 
 ## 历史兼容
 
+眼动采集的进程协议、质量约束和数据格式见 [gaze.md](gaze.md)。
+主进程不导入 GazeFollower、OpenCV 或 MNN。桌面安装包包含 `gaze-runtime/`，
+这是在隔离环境中冻结的独立可执行后端，包含 Python、依赖、本地公开模型和第三方授权。
+安装版不读取开发用 Python 配置，按主程序位置定位后端，不依赖工作目录或联网下载。
+源码版优先使用本地冻结构建，其次使用开发 Python；模型依赖不进入主界面进程。
+`scripts/build_gaze.py` 负责隔离构建和无摄像头模型自检，`build_desktop.py` 组合两个运行目录。
+Windows Inno Setup 与 Ubuntu `.deb` 均完整包含后端，安装检查再次验证模型能加载。
+第三方组件的授权不因本项目 MIT 许可而改变。
+采集通过独立会话目录、事件 ID 和标注版本快照关联，不改变正式标注 JSON。
+
 存储层保留旧文件中的来源、置信度、复核状态等元数据，以免整理代码造成数据损失。
 这些兼容字段不代表当前应用还包含模型推理或复核工作流。
 历史不连续观测范围也不会在可视化中被扩展成新的事实。
@@ -56,7 +70,10 @@ ManualWorkbenchWindow
 ## English summary
 
 All launchers enter `app.main()` and create the manual workbench. The UI reuses a
-manual data-services layer and a frame-player base; no inference/network services remain.
+manual data-services layer and a frame-player base. Optional consent-based gaze capture
+runs in a bundled private process; it never predicts pig behaviours or changes SEG.
+The installer includes its Python runtime, dependencies and public models. Source
+development may use an external environment. No camera is opened by build/install checks.
 Commands own validation and atomic writes, storage owns JSON/CSV compatibility,
 and widgets only render or request edits. Existing ranges autosave; new ranges
 require explicit completion. Facility propagation is separately confirmed and backed up.

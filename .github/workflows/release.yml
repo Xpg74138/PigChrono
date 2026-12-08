@@ -62,7 +62,7 @@ jobs:
           - os: windows-2022
             platform: windows-x64
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 60
     env:
       QT_QPA_PLATFORM: offscreen
       PYTHONUTF8: '1'
@@ -77,7 +77,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libegl1 libgl1 libxkbcommon-x11-0 libxcb-cursor0
+          sudo apt-get install -y libegl1 libgl1 libxkbcommon-x11-0 libxcb-cursor0 libportaudio2
       - name: Install Python dependencies
         run: python -m pip install ".[dev,desktop-build]"
       - name: Lint source
@@ -102,20 +102,7 @@ jobs:
       - name: Build and check Windows installer
         if: runner.os == 'Windows'
         shell: pwsh
-        run: |
-          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
-          if (!(Test-Path $compiler)) { throw 'Inno Setup compiler is missing' }
-          $bundle = (Resolve-Path build/desktop/dist/PigChrono).Path
-          $assets = Join-Path (Get-Location) 'release-assets'
-          New-Item -ItemType Directory -Force $assets | Out-Null
-          & $compiler "/DAppVersion=$env:RELEASE_VERSION" "/DBundleDir=$bundle" "/O$assets" packaging/windows.iss
-          if ($LASTEXITCODE -ne 0) { throw 'Installer compilation failed' }
-          $installer = Join-Path $assets "PigChrono-$env:RELEASE_VERSION-Windows-x64-Setup.exe"
-          $install = Join-Path $env:RUNNER_TEMP 'pigchrono-installed'
-          $process = Start-Process $installer -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', "/DIR=$install") -Wait -PassThru
-          if ($process.ExitCode -ne 0) { throw "Installation failed: $($process.ExitCode)" }
-          python scripts/smoke_desktop.py --program (Join-Path $install 'PigChrono.exe')
-          if ($LASTEXITCODE -ne 0) { throw 'Installed application check failed' }
+        run: ./scripts/build_windows_installer.ps1 -Version $env:RELEASE_VERSION
       - uses: actions/upload-artifact@v4
         with:
           name: pigchrono-installer-${{ matrix.platform }}

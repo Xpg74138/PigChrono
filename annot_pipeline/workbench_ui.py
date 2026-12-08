@@ -36,6 +36,7 @@ from annot_pipeline import label_catalog as catalog
 from annot_pipeline import legacy_annotations as legacy
 from annot_pipeline.desktop import find_frame_dir as desktop_find_frame_dir
 from annot_pipeline.desktop_resources import RESOURCES, install_fonts
+from annot_pipeline.gaze_integration import GazeWorkbenchMixin
 from annot_pipeline.label_manager_ui import LabelManagerDialog
 from annot_pipeline.manual_ui import ManualRelationAnnotatorWindow
 from annot_pipeline.workbench_commands import (
@@ -190,6 +191,10 @@ class WorkbenchMixin:
         self.label_manager_button.setToolTip("标签管理 · Ctrl+L")
         self.label_manager_button.clicked.connect(lambda: self.open_label_manager())
         top.addWidget(self.label_manager_button)
+        self.gaze_button = QToolButton()
+        self.gaze_button.setText("眼动")
+        self.gaze_button.setAccessibleName("眼动采集与轨迹回放")
+        top.addWidget(self.gaze_button)
         for name, text, action in (
             ("select", "选择 · V", lambda: self.set_hand(False)),
             ("hand", "平移 · 按住H / 中键拖动", lambda: self.set_hand(True)),
@@ -418,6 +423,9 @@ class WorkbenchMixin:
         self.save_indicator.setObjectName("saveIndicator")
         status.addWidget(self.save_indicator)
         status.addWidget(self.status_label, 1)
+        self.gaze_status = QLabel("眼动 · 未连接")
+        self.gaze_status.setAccessibleName("眼动采集状态")
+        status.addWidget(self.gaze_status)
         self.area_indicator = QLabel("", self.status_bar)
         self.area_indicator.setProperty("muted", True)
         self.area_indicator.hide()
@@ -2081,6 +2089,7 @@ class WorkbenchMixin:
             ("F1", "快捷键帮助", self.show_shortcuts, True),
             ("Escape", "取消/退出专注", self.cancel_edit, True),
             ("Ctrl+K", "命令搜索", self.show_command_search, True),
+            ("Ctrl+Shift+G", "眼动采集", self.open_gaze, True),
         ):
             bind(key, title, callback, global_key)
         for index, label in enumerate(LABEL_KEYS, 1):
@@ -2275,5 +2284,5 @@ class WorkbenchMixin:
         super().closeEvent(event)
 
 
-class ManualWorkbenchWindow(WorkbenchMixin, ManualRelationAnnotatorWindow):
+class ManualWorkbenchWindow(GazeWorkbenchMixin, WorkbenchMixin, ManualRelationAnnotatorWindow):
     pass

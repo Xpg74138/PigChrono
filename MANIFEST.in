@@ -1,4 +1,6 @@
 include README.md README.en.md LICENSE CONTRIBUTING.md
+include scripts/build_desktop.py scripts/build_gaze.py scripts/smoke_desktop.py scripts/create_demo.py
+include scripts/build_windows_installer.ps1
 recursive-include configs *.example.json
-recursive-include packaging *.desktop *.iss
+recursive-include packaging *.desktop *.iss *.txt
 recursive-include annot_pipeline/resources *.svg *.otf *.txt

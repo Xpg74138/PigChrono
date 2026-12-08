@@ -767,6 +767,10 @@ class WorkbenchCanvas(QWidget):
             painter.drawRoundedRect(rect.adjusted(-3, -3, 3, 3), 3, 3)
             visual.draw_chip(painter, text, rect, color, solid=True)
             self.selection_chip_rect = rect
+        painter.end()
+        gaze = getattr(w, "gaze", None)
+        if gaze is not None:
+            gaze.presented(geometry)
 
 
 class WorkbenchTimeline(QWidget):

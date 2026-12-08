@@ -44,6 +44,46 @@ def test_release_publish_configures_python_before_checksum_step():
     assert "python-version: '3.11'" in setup
 
 
+def test_windows_preview_builds_installs_and_uploads_without_publishing():
+    root = Path(__file__).resolve().parents[1]
+    workflow = (root / ".github/workflows/windows-preview.yml").read_text(encoding="utf-8")
+    assert "runs-on: windows-2022" in workflow and "branches: [main," in workflow
+    assert "workflow_dispatch:" in workflow and "contents: read" in workflow
+    assert "python scripts/build_desktop.py" in workflow
+    assert "build_windows_installer.ps1 -Version" in workflow
+    assert "name: PigChrono-Windows-Gaze-Preview" in workflow
+    assert "retention-days: 14" in workflow
+    assert "gh release" not in workflow and "contents: write" not in workflow
+    script = (root / "scripts/build_windows_installer.ps1").read_text(encoding="utf-8")
+    assert "gaze-runtime\\PigChronoGaze.exe" in script
+    assert "scripts/smoke_desktop.py" in script and "Start-Process $installer" in script
+    release = (root / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    assert "build_windows_installer.ps1 -Version" in release
+
+
+def test_windows_preview_checksum_names_cannot_be_confused_with_old_release(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[1]
+    workflow = (root / ".github/workflows/windows-preview.yml").read_text(encoding="utf-8")
+    step = workflow.split("      - name: Identify preview and create checksum\n", 1)[1]
+    code = dedent(step.split("        run: |\n", 1)[1].split("\n      - uses:", 1)[0])
+    assets = tmp_path / "release-assets"
+    assets.mkdir()
+    payload = b"synthetic Windows installer\x00" * 50000
+    original = assets / "PigChrono-0.0.1-Windows-x64-Setup.exe"
+    original.write_bytes(payload)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("RELEASE_VERSION", "0.0.1")
+    monkeypatch.setenv("GITHUB_SHA", "abc123456789")
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary.md"))
+    exec(compile(code, "windows-preview-checksum", "exec"), {})
+    name = "PigChrono-0.0.1-gaze-abc1234-Windows-x64-Setup.exe"
+    assert not original.exists() and (assets / name).read_bytes() == payload
+    assert (
+        assets / "SHA256SUMS.txt"
+    ).read_text() == f"{hashlib.sha256(payload).hexdigest()}  {name}\n"
+    assert "Artifacts" in (tmp_path / "summary.md").read_text()
+
+
 @pytest.mark.parametrize("assets_state", ["complete", "missing", "too_small"])
 def test_release_checksum_step_validates_installers(tmp_path, monkeypatch, assets_state):
     root = Path(__file__).resolve().parents[1]
@@ -121,6 +161,8 @@ def test_build_dry_run_creates_no_artifacts(tmp_path):
     )
     plan = json.loads(result.stdout)
     assert "PyInstaller" in plan["command"] and plan["deb"].endswith(".deb")
+    assert plan["gaze"]["destination"].replace("\\", "/").endswith("PigChrono/gaze-runtime")
+    assert plan["gaze"]["requirements"].endswith("gaze-requirements.txt")
     assert not output.exists()
 
 

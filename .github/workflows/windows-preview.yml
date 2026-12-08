@@ -1,0 +1,78 @@
+name: Windows preview installer
+
+on:
+  push:
+    branches: [main, 'gaze/**']
+    paths:
+      - '.github/workflows/windows-preview.yml'
+      - 'annot_pipeline/**'
+      - 'scripts/**'
+      - 'packaging/**'
+      - 'tests/**'
+      - 'pyproject.toml'
+      - 'MANIFEST.in'
+      - 'annotate_desktop.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-preview-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PYTHONUTF8: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Resolve app version
+        shell: python
+        run: |
+          import os, pathlib, tomllib
+          version = tomllib.loads(pathlib.Path('pyproject.toml').read_text())['project']['version']
+          with open(os.environ['GITHUB_ENV'], 'a') as stream:
+              stream.write(f'RELEASE_VERSION={version}\n')
+      - name: Install build dependencies
+        run: python -m pip install ".[dev,desktop-build]"
+      - name: Lint source
+        run: python -m ruff check annot_pipeline scripts tests
+      - name: Check formatting
+        run: python -m ruff format --check annot_pipeline scripts tests
+      - name: Test source
+        run: python -m pytest -q -p no:cacheprovider
+      - name: Build app and private gaze runtime
+        run: python scripts/build_desktop.py
+      - name: Package and test installed Windows app
+        shell: pwsh
+        run: ./scripts/build_windows_installer.ps1 -Version $env:RELEASE_VERSION
+      - name: Identify preview and create checksum
+        shell: python
+        run: |
+          import hashlib, os, pathlib
+          root = pathlib.Path('release-assets')
+          version, revision = os.environ['RELEASE_VERSION'], os.environ['GITHUB_SHA'][:7]
+          original = root / f'PigChrono-{version}-Windows-x64-Setup.exe'
+          preview = root / f'PigChrono-{version}-gaze-{revision}-Windows-x64-Setup.exe'
+          assert original.stat().st_size > 1024 * 1024, 'Installer is unexpectedly small'
+          original.rename(preview)
+          with preview.open('rb') as stream:
+              checksum = hashlib.file_digest(stream, 'sha256').hexdigest()
+          (root / 'SHA256SUMS.txt').write_text(f'{checksum}  {preview.name}\n', encoding='utf-8')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as stream:
+              stream.write(f'## Windows gaze preview\n\nDownload **PigChrono-Windows-Gaze-Preview** from this run\'s **Artifacts**, unzip it, then run `{preview.name}`. Python and public gaze models are included.\n\nThis is a preview build; existing GitHub Releases are unchanged.\n')
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PigChrono-Windows-Gaze-Preview
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0

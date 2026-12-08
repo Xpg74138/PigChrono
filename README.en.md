@@ -19,6 +19,7 @@ intervals on a two-lane timeline using frame sequences from fixed-camera videos.
 - One JSON document per clip, including nullable legacy annotations.
 - 0.25×–4× playback, zoom/pan, keyboard shortcuts, relation arrows and PNG/JSON/CSV/JSONL export.
 - PySide6 UI with native-platform Windows `.exe` and Ubuntu `.deb` build scripts.
+- Optional webcam gaze recording with nine-point calibration, held-out validation and replay.
 
 ## Download and install
 
@@ -72,7 +73,19 @@ python scripts/create_demo.py --output workspace/demo/frames
 pigchrono --clip-dir workspace/demo/frames
 ```
 
+## Optional gaze recording
+
+Full desktop builds include a private gaze runtime and public models; no separate
+Python setup or model download is needed. Open **Gaze** or press `Ctrl+Shift+G`,
+complete nine-point calibration and independent five-point validation,
+then record while annotating. Gaze is linked to displayed frames, subjects, labels and
+annotation revisions, with a separate replay canvas. Explicit consent is required;
+face video is not saved. See the [gaze guide](docs/gaze.md) for setup, storage, quality
+limits and third-party licensing. The gaze component retains GazeFollower's
+CC BY-NC-SA 4.0 terms, including its NonCommercial condition.
+
 ## Input data
+
 
 Each clip is a directory of image frames and matching LabelMe/X-AnyLabeling-style JSON files:
 
@@ -254,13 +267,27 @@ python scripts/build_desktop.py         # Windows
 Output: `build/desktop/`. Windows produces a complete `dist/PigChrono/` runtime
 directory; compile `packaging/windows.iss` with Inno Setup to create the installer.
 Ubuntu output is `pigchrono_0.0.1_amd64.deb`.
+The builder creates an isolated gaze build environment using the
+[pinned requirements](packaging/gaze-requirements.txt), then ships only the frozen
+backend under `dist/PigChrono/gaze-runtime/`. Building requires network access;
+installed recording/replay is offline. Build and installation checks run real model
+inference on a public example image without opening a camera.
 
 The [release workflow](.github/workflows/release.yml) supports `v*` tags,
 `release/v*` branches and manual dispatch. Installers and `SHA256SUMS.txt` are
 published after tests and installation checks pass on both platforms.
+
+For Windows test builds, use [Windows preview installer](.github/workflows/windows-preview.yml).
+App/build/test changes pushed to `main` trigger a build; manual runs are also supported.
+Download **PigChrono-Windows-Gaze-Preview** from the successful run's **Artifacts**,
+unzip it and run the `.exe` whose name contains `gaze` and the commit's short SHA.
+The preview includes the private gaze runtime and public models, expires after 14 days,
+and does not create tags or replace existing Releases.
 
 ## License
 
 Code: [MIT](LICENSE). Bundled Noto fonts retain their
 [original license](annot_pipeline/resources/fonts/LICENSE.Noto.txt).
 PySide6, Pillow and other dependencies remain under their respective licenses.
+GazeFollower and its public model, included in full desktop builds, retain
+CC BY-NC-SA 4.0 terms. See [installer notices](packaging/INSTALLER-NOTICES.txt).

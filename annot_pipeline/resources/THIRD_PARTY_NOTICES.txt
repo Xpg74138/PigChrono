@@ -15,3 +15,12 @@ https://www.python.org/
 https://code.qt.io/cgit/qt/
 https://code.qt.io/cgit/pyside/pyside-setup.git/
 https://github.com/python-pillow/Pillow
+
+Desktop installers include an isolated GazeFollower runtime under gaze-runtime/.
+GazeFollower and its public model retain their CC BY-NC-SA 4.0 terms; the PigChrono
+MIT license does not replace them. See gaze-runtime/THIRD_PARTY_NOTICES.txt and
+gaze-runtime/_internal/gazefollower-1.1.1.dist-info/licenses/LICENSE-CC-BY-NC-SA.
+No private or restricted 32M model is included. Review the NonCommercial,
+attribution and ShareAlike terms before using or redistributing this component.
+https://github.com/GanchengZhu/GazeFollower
+https://creativecommons.org/licenses/by-nc-sa/4.0/

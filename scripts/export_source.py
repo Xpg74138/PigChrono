@@ -22,6 +22,8 @@ FILES = {
     "configs/manual.example.json",
     "configs/facilities.example.json",
     "scripts/build_desktop.py",
+    "scripts/build_gaze.py",
+    "scripts/build_windows_installer.ps1",
     "scripts/convert_annotations_json.py",
     "scripts/create_demo.py",
     "scripts/export_source.py",
@@ -31,7 +33,7 @@ SOURCE_DIRS = ("annot_pipeline", "tests", "packaging", ".github", "docs")
 SUFFIXES = {
     "annot_pipeline": {".py", ".svg", ".otf", ".txt"},
     "tests": {".py"},
-    "packaging": {".desktop", ".iss"},
+    "packaging": {".desktop", ".iss", ".txt"},
     ".github": {".yml", ".md"},
     "docs": {".md", ".png", ".svg"},
 }

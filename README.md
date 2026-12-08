@@ -18,6 +18,7 @@ PigChrono 是基于实例分割（SEG）的猪只姿态与行为时序标注工�
 - 每个片段使用一个 JSON 保存姿态、行为与兼容记录，支持主体和目标留空。
 - 支持 0.25×–4× 播放、缩放平移、快捷键、关系箭头、PNG/JSON/CSV/JSONL 导出。
 - 基于 PySide6，提供 Windows `.exe` 和 Ubuntu `.deb` 构建脚本。
+- 可选摄像头眼动采集：九点校准、独立验证、标注上下文关联与轨迹回放。
 
 ## 下载与安装
 
@@ -73,6 +74,16 @@ pigchrono --config "/path/to/manual.json" --clip-dir "/path/to/frames"
 python scripts/create_demo.py --output workspace/demo/frames
 pigchrono --clip-dir workspace/demo/frames
 ```
+
+## 眼动采集（可选）
+
+完整桌面构建内置眼动运行环境和模型，无需另装 Python 或下载权重。
+点击顶部“眼动”或按 `Ctrl+Shift+G`，完成九点校准和独立五点验证后开始记录。
+眼动数据与当前显示帧、主体、标签和标注版本关联，
+支持独立画布回放。摄像头需明确同意后启用，默认不保存人脸视频。
+
+源码开发配置、数据格式、质量门限和第三方授权见 [眼动采集指南](docs/gaze.md)。
+眼动组件遵循 GazeFollower 的 CC BY-NC-SA 4.0 授权，使用前请确认非商业用途等条件。
 
 ## 输入要求
 
@@ -275,11 +286,22 @@ python scripts/build_desktop.py
 
 默认产物在 `build/desktop/`：Windows 的 `dist/PigChrono/` 是完整运行目录，
 安装程序再用 Inno Setup 编译 `packaging/windows.iss`；Ubuntu 产物为 `pigchrono_0.0.1_amd64.deb`。
+构建脚本自动创建隔离的眼动构建环境，安装 [固定依赖](packaging/gaze-requirements.txt)，
+将独立可执行后端放入 `dist/PigChrono/gaze-runtime/`，不携带构建用虚拟环境。
+首次构建需要联网；安装后的采集与回放不联网。构建及安装检查会运行不打开摄像头的模型推理自检。
 
 [发布工作流](.github/workflows/release.yml) 支持 `v*` 标签、`release/v*` 分支和手动触发，
 完成双平台测试与安装检查后发布安装包及 `SHA256SUMS.txt`。
+
+Windows 测试构建使用 [Windows preview installer](.github/workflows/windows-preview.yml)。
+推送应用、打包或测试代码到 `main` 会自动构建，也可在 Actions 中手动运行。
+构建成功后，在该次运行的 **Artifacts** 下载 `PigChrono-Windows-Gaze-Preview`，
+解压后运行文件名含 `gaze` 和提交短哈希的 `.exe`。测试构建包含眼动环境和公开模型，
+不创建标签或替换已发布的 Release；产物保留 14 天。
 
 ## 许可
 
 代码采用 [MIT License](LICENSE)。Noto 字体使用其[原始许可证](annot_pipeline/resources/fonts/LICENSE.Noto.txt)，
 PySide6、Pillow 等依赖遵守各自许可证。
+随完整桌面构建分发的 GazeFollower 眼动组件及公开模型遵循 CC BY-NC-SA 4.0，
+第三方声明见 [INSTALLER-NOTICES.txt](packaging/INSTALLER-NOTICES.txt)。
