@@ -77,7 +77,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libegl1 libgl1 libxkbcommon-x11-0 libxcb-cursor0 libportaudio2
+          sudo apt-get install -y libegl1 libgles2 libgl1 libxkbcommon-x11-0 libxcb-cursor0 libportaudio2
       - name: Install Python dependencies
         run: python -m pip install ".[dev,desktop-build]"
       - name: Lint source

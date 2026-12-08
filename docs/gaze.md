@@ -21,8 +21,12 @@ python -m venv .venv-gaze
 Ubuntu：
 
 ```bash
+sudo apt-get install -y libegl1 libgles2 libgl1 libportaudio2
 .venv-gaze/bin/python -m pip install "setuptools<81" "gazefollower @ https://github.com/GanchengZhu/GazeFollower/archive/68b89c87aa4bd789158127718184cf3a6a425d33.zip"
 ```
+
+MediaPipe 的 CPU 后端也依赖 EGL/GLES 系统库。Ubuntu 安装包会声明这些依赖；
+源码环境缺少时，后端会报告具体库名和安装命令。
 
 Windows PowerShell：
 
@@ -161,3 +165,6 @@ The bundled GazeFollower backend and public 7M model retain their own CC BY-NC-S
 terms and are not relicensed as MIT. No private 32M model is included. Review their
 authorization before use or redistribution. Source developers may build the private
 runtime or use a separate Python environment; installers never require that setup.
+On Ubuntu, source environments also need `libegl1`, `libgles2`, `libgl1` and
+`libportaudio2`. EGL/GLES libraries are required even for CPU-only MediaPipe;
+the `.deb` declares them as package dependencies.

@@ -1,3 +1,4 @@
+import ctypes
 import json
 import subprocess
 import sys
@@ -8,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from annot_pipeline.gaze_worker import Backend, clock_fields, finite_pair
+from annot_pipeline.gaze_worker import Backend, check_native_libraries, clock_fields, finite_pair
 
 
 @pytest.fixture(autouse=True)
@@ -21,6 +22,39 @@ def test_backend_reports_high_resolution_alignment_clock():
     assert fields["clock"] == "perf_counter_ns"
     assert fields["clock_implementation"]
     assert fields["clock_resolution_ns"] > 0
+
+
+def test_linux_checks_media_pipe_libraries_before_loading_models(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    loaded = []
+    monkeypatch.setattr(ctypes, "CDLL", loaded.append)
+    check_native_libraries()
+    assert loaded == ["libEGL.so.1", "libGLESv2.so.2"]
+
+
+@pytest.mark.parametrize(
+    "library,package", [("libEGL.so.1", "libegl1"), ("libGLESv2.so.2", "libgles2")]
+)
+def test_missing_linux_library_reports_package_and_keeps_loader_error(
+    monkeypatch, library, package
+):
+    monkeypatch.setattr(sys, "platform", "linux")
+    error = OSError(f"{library}: cannot open shared object file: No such file or directory")
+
+    def load(name):
+        if name == library:
+            raise error
+
+    monkeypatch.setattr(ctypes, "CDLL", load)
+    with pytest.raises(RuntimeError, match=f"sudo apt install {package}") as result:
+        check_native_libraries()
+    assert library in str(result.value) and result.value.__cause__ is error
+
+
+def test_windows_does_not_require_linux_graphics_libraries(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(ctypes, "CDLL", lambda *_: pytest.fail("Linux-only dependency probe"))
+    check_native_libraries()
 
 
 def test_alignment_counter_is_in_the_same_domain_across_processes():

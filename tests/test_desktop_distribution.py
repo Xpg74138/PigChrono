@@ -38,6 +38,36 @@ def test_windows_installer_recipe_keeps_external_annotations_outside_uninstall()
     assert "UninstallDelete" not in text and "{#BundleDir}" in text
 
 
+def test_ubuntu_build_and_package_declare_media_pipe_graphics_libraries(tmp_path, monkeypatch):
+    from scripts import build_desktop
+
+    root = Path(__file__).resolve().parents[1]
+    workflow = (root / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    install = next(line for line in workflow.splitlines() if "sudo apt-get install -y" in line)
+    assert {"libegl1", "libgles2"}.issubset(install.split())
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    (bundle / "PigChrono").write_text("synthetic runtime")
+    controls = []
+
+    def build_deb(command, **kwargs):
+        assert command[:3] == ["dpkg-deb", "--root-owner-group", "--build"]
+        assert kwargs["check"] is True
+        controls.append((Path(command[3]) / "DEBIAN/control").read_text(encoding="utf-8"))
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(build_desktop.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(build_desktop.platform, "libc_ver", lambda: ("glibc", "2.35"))
+    monkeypatch.setattr(build_desktop.shutil, "which", lambda *_: "dpkg-deb")
+    # Only inspect metadata; Windows runners need not grant symlink privileges.
+    monkeypatch.setattr(Path, "symlink_to", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(build_desktop.subprocess, "run", build_deb)
+    build_desktop.make_deb(bundle, tmp_path / "test.deb", __version__)
+    assert len(controls) == 1
+    dependencies = next(line for line in controls[0].splitlines() if line.startswith("Depends:"))
+    assert {"libegl1", "libgles2"}.issubset(part.strip() for part in dependencies.split(","))
+
+
 def test_release_publish_configures_python_before_checksum_step():
     root = Path(__file__).resolve().parents[1]
     workflow = (root / ".github/workflows/release.yml").read_text(encoding="utf-8")

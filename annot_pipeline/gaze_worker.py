@@ -35,7 +35,25 @@ def clock_fields():
     )
 
 
+def check_native_libraries():
+    if not sys.platform.startswith("linux"):
+        return
+    import ctypes
+
+    # MediaPipe's CPU backend still links EGL/GLES. The SDK catches its loader
+    # errors, so check these first to report the missing OS package explicitly.
+    for library, package in (("libEGL.so.1", "libegl1"), ("libGLESv2.so.2", "libgles2")):
+        try:
+            ctypes.CDLL(library)
+        except OSError as error:
+            raise RuntimeError(
+                f"眼动后端无法加载 {library}；请安装 {package}（sudo apt install {package}）。"
+                f"详细错误：{error}"
+            ) from error
+
+
 def load_models():
+    check_native_libraries()
     import gazefollower
     from gazefollower.face_alignment import MediaPipeFaceAlignment
     from gazefollower.gaze_estimator import MGazeNetGazeEstimator
