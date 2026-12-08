@@ -19,12 +19,14 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QLineEdit,
     QPushButton,
+    QScrollArea,
     QSlider,
     QSpinBox,
     QTableWidget,
@@ -33,7 +35,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from annot_pipeline.gaze_data import CALIBRATION_POINTS, VALIDATION_POINTS, digest, load_trace
+from annot_pipeline.gaze_data import (
+    CALIBRATION_POINTS,
+    QUALITY_LABELS,
+    VALIDATION_POINTS,
+    digest,
+    load_trace,
+)
 
 
 class GazeSetupDialog(QDialog):
@@ -64,6 +72,15 @@ class GazeSetupDialog(QDialog):
         self.camera = QSpinBox()
         self.camera.setRange(0, 20)
         form.addRow("摄像头编号", self.camera)
+        self.resolution = QComboBox()
+        for title, value in (
+            ("720p（推荐）", "1280x720"),
+            ("1080p", "1920x1080"),
+            ("480p", "640x480"),
+        ):
+            self.resolution.addItem(title, value)
+        self.resolution.setToolTip("请求摄像头原生分辨率；连接后显示实际值。低帧率时可降低一级。")
+        form.addRow("摄像头分辨率", self.resolution)
         self.screen = QComboBox()
         for screen in controller.window.screen().virtualSiblings():
             self.screen.addItem(
@@ -107,7 +124,16 @@ class GazeSetupDialog(QDialog):
         self.threshold.setSuffix(" %")
         self.threshold.setToolTip("独立验证中位误差上限，占屏幕对角线的百分比；P95 不超过其两倍。")
         form.addRow("验证误差门限", self.threshold)
-        layout.addLayout(form)
+        form_widget = QWidget()
+        form_widget.setLayout(form)
+        settings_scroll = QScrollArea()
+        settings_scroll.setWidgetResizable(True)
+        settings_scroll.setFrameShape(QFrame.NoFrame)
+        settings_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        settings_scroll.setMinimumHeight(120)
+        settings_scroll.setMaximumHeight(340)
+        settings_scroll.setWidget(form_widget)
+        layout.addWidget(settings_scroll, 2)
         self.consent = QCheckBox("同意本机眼动采集；不保存人脸视频")
         layout.addWidget(self.consent)
         notice = QLabel(
@@ -119,8 +145,19 @@ class GazeSetupDialog(QDialog):
         layout.addWidget(notice)
         self.preview = QLabel("摄像头未启用")
         self.preview.setAlignment(Qt.AlignCenter)
-        self.preview.setMinimumHeight(160)
+        self.preview.setMinimumHeight(96)
         layout.addWidget(self.preview, 1)
+        self.quality = QLabel("采样质量 · 未连接")
+        self.quality.setWordWrap(True)
+        self.quality.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        layout.addWidget(self.quality)
+        self.camera_metrics = QLabel("读帧 / 推理速率 · 等待采样")
+        self.camera_metrics.setWordWrap(True)
+        self.camera_metrics.setToolTip(
+            "软件耗时从摄像头读取完成到推理完成，不含硬件曝光和驱动缓冲延迟。"
+            "预览最多刷新 10 次/秒，不代表摄像头或眼动采样速率。"
+        )
+        layout.addWidget(self.camera_metrics)
         self.status = QLabel("未连接")
         self.status.setWordWrap(True)
         self.status.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -219,6 +256,9 @@ class TargetDialog(QDialog):
         self.painted_ns = 0
         self.current_target = None
         self.accepted = 0
+        self.minimum_samples = 36 if mode == "calibration" else 24
+        self.minimum_duration_ns = 2_000_000_000 if mode == "calibration" else 1_500_000_000
+        self.quality_hint = ""
 
     def center(self):
         x, y = self.points[self.order[self.index]]
@@ -228,6 +268,10 @@ class TargetDialog(QDialog):
         if self.current_target and self.current_target["target_id"] == target_id:
             self.accepted = accepted
             self.update()
+
+    def sample_quality(self, issues):
+        self.quality_hint = "；".join(QUALITY_LABELS.get(issue, issue) for issue in issues[:2])
+        self.update()
 
     def begin_sampling(self):
         if self.stage != "ready":
@@ -269,7 +313,7 @@ class TargetDialog(QDialog):
                 self.begin_sampling()
         elif self.stage == "sampling":
             elapsed = now - self.current_target["from_ns"]
-            if elapsed >= 1_500_000_000 and self.accepted >= 24:
+            if elapsed >= self.minimum_duration_ns and self.accepted >= self.minimum_samples:
                 self.close_point()
                 self.next_point()
             elif now >= self.current_target["until_ns"]:
@@ -313,8 +357,8 @@ class TargetDialog(QDialog):
         hint = {
             "settling": "先稳定注视圆点",
             "ready": "保持注视 · 空格或点击圆点开始",
-            "sampling": f"有效样本 {self.accepted}/24 · 保持头部不动",
-            "retry": f"有效样本不足（{self.accepted}/24）· 空格或点击重采",
+            "sampling": f"有效样本 {self.accepted}/{self.minimum_samples} · 保持头部不动",
+            "retry": f"有效样本不足（{self.accepted}/{self.minimum_samples}）· 空格或点击重采",
         }[self.stage]
         painter.drawText(
             self.rect().adjusted(20, 15, -20, -15),
@@ -323,6 +367,13 @@ class TargetDialog(QDialog):
             f"{self.index + 1}/{len(self.points)}"
             f" · {hint} · Esc 取消",
         )
+        if self.quality_hint:
+            painter.setPen(QColor("#9a3412"))
+            painter.drawText(
+                self.rect().adjusted(20, 45, -20, -15),
+                Qt.AlignTop | Qt.AlignHCenter,
+                "⚠ " + self.quality_hint,
+            )
         painter.setPen(QPen(QColor("#1d4ed8"), 3))
         painter.setBrush(QColor("#ffffff"))
         painter.drawEllipse(self.center(), 16, 16)
@@ -341,6 +392,7 @@ class TargetDialog(QDialog):
             self.accept()
             return
         self.index += 1
+        self.quality_hint = ""
         self.presented, self.stage, self.accepted = False, "settling", 0
         self.update()
 
@@ -402,6 +454,15 @@ class ValidationReportDialog(QDialog):
                 )
             )
         layout.addWidget(QLabel("蓝色十字：目标 · 橙色圆点：预测中位位置 · 连线：偏移"))
+        details = result.get("calibration", {}).get("details", {})
+        if details.get("mapping"):
+            mapping = "原始坐标仿射" if details["mapping"] == "raw-affine" else "高维特征岭回归"
+            method = QLabel(
+                f"校准映射 · {mapping} · 校准点留一误差 {details['cv_error_normalized'] * 100:.2f}%"
+                "（非独立验证）"
+            )
+            method.setWordWrap(True)
+            layout.addWidget(method)
         layout.addWidget(ValidationMap(result, screen_size), 1)
         headers = ["点位", "有效 / 总样本", "中位 %", "P95 %"]
         if physical:
@@ -431,6 +492,17 @@ class ValidationReportDialog(QDialog):
                 table.setItem(row, column, QTableWidgetItem(value))
         table.setMaximumHeight(195)
         layout.addWidget(table)
+        rejected = result.get("quality_rejected_counts", {})
+        if rejected:
+            summary = QLabel(
+                "质量拒绝（可多项）· "
+                + "；".join(
+                    f"{QUALITY_LABELS.get(key, key)} {count}"
+                    for key, count in sorted(rejected.items(), key=lambda item: -item[1])[:4]
+                )
+            )
+            summary.setWordWrap(True)
+            layout.addWidget(summary)
         note = QLabel(
             "误差按全部有效样本计算，占屏幕对角线；未选择最接近目标的窗口，也未用验证点训练模型。"
         )

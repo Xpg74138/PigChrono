@@ -25,8 +25,8 @@ intervals on a two-lane timeline using frame sequences from fixed-camera videos.
 
 Download native installers from [GitHub Releases](https://github.com/Xpg74138/PigChrono/releases):
 
-- Windows 10/11 x64: run `PigChrono-0.0.3-Windows-x64-Setup.exe`.
-- Ubuntu 22.04/24.04 amd64: run `sudo apt install ./pigchrono_0.0.3_amd64.deb`.
+- Windows 10/11 x64: run `PigChrono-0.0.4-Windows-x64-Setup.exe`.
+- Ubuntu 22.04/24.04 amd64: run `sudo apt install ./pigchrono_0.0.4_amd64.deb`.
 
 Launch PigChrono from the application menu. Python is bundled. Windows installers
 are not code-signed. Release notes and SHA-256 checksums accompany the downloads.
@@ -84,7 +84,10 @@ face video is not saved. See the [gaze guide](docs/gaze.md) for setup, storage, 
 limits and third-party licensing. The gaze component retains GazeFollower's
 CC BY-NC-SA 4.0 terms, including its NonCommercial condition.
 By default, fixate and press Space or click each target to collect samples.
-Targets advance only after enough usable samples; **View validation points** shows spatial errors.
+Choose 720p, 1080p or 480p capture; the panel reports the actual camera resolution and quality warnings.
+Calibration waits for stable head/iris geometry and compares affine and feature-ridge mappings
+using held-out calibration targets. Targets advance only after enough usable samples;
+**View validation points** shows spatial errors and quality-rejection counts.
 
 ## Input data
 
@@ -268,7 +271,7 @@ python scripts/build_desktop.py         # Windows
 
 Output: `build/desktop/`. Windows produces a complete `dist/PigChrono/` runtime
 directory; compile `packaging/windows.iss` with Inno Setup to create the installer.
-Ubuntu output is `pigchrono_0.0.3_amd64.deb`.
+Ubuntu output is `pigchrono_0.0.4_amd64.deb`.
 The builder creates an isolated gaze build environment using the
 [pinned requirements](packaging/gaze-requirements.txt), then ships only the frozen
 backend under `dist/PigChrono/gaze-runtime/`. Building requires network access;
@@ -278,8 +281,8 @@ inference on a public example image without opening a camera.
 The [release workflow](.github/workflows/release.yml) supports `v*` tags,
 `release/v*` branches and manual dispatch. Installers and `SHA256SUMS.txt` are
 published after tests and installation checks pass on both platforms.
-After committing a version update, push the matching tag (for example, `v0.0.3`),
-or enter `0.0.3` under Actions → Release installers → Run workflow.
+After committing a version update, push the matching tag (for example, `v0.0.4`),
+or enter `0.0.4` under Actions → Release installers → Run workflow.
 Use a new version for each release; published installer assets are not overwritten.
 Pushing only to `main` does not create a formal Release.
 

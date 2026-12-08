@@ -5,6 +5,7 @@ import time
 import pytest
 from PySide6.QtCore import QPoint, QProcess, Qt
 from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QScrollArea
 from test_workbench import app as app
 from test_workbench import window as window
 
@@ -201,10 +202,72 @@ def test_manual_target_waits_for_confirmation_and_real_sample_count(window, app)
     assert dialog.index == 0
     dialog.sample_progress("stale-target", 100)
     assert dialog.accepted == 8
-    dialog.sample_progress(target["target_id"], 24)
+    dialog.sample_progress(target["target_id"], 36)
     dialog.tick()
     assert dialog.index == 1 and dialog.current_target is None
     dialog.reject()
+
+
+def test_quality_warnings_are_visible_in_setup_and_target_without_hiding_controls(window, app):
+    gaze = prepare(window)
+    assert gaze.dialog.resolution.currentData() == "1280x720"
+    gaze.start_targets("calibration")
+    app.processEvents()
+    gaze.sample(
+        dict(
+            sequence=1,
+            capture_ns=time.perf_counter_ns(),
+            valid=False,
+            screen_norm_xy=None,
+            quality_issues=["head_changed", "image_blurred"],
+        )
+    )
+    assert "头位偏离" in gaze.dialog.quality.text()
+    assert "头位偏离" in gaze.target_dialog.quality_hint
+    assert gaze.target_dialog.minimum_samples == 36
+    gaze.target_dialog.reject()
+
+
+def test_resolution_is_locked_while_camera_process_is_connected(window):
+    gaze = prepare(window)
+    gaze.process = object()
+    gaze.update_controls()
+    assert not gaze.dialog.resolution.isEnabled()
+    gaze.process = None
+    gaze.update_controls()
+    assert gaze.dialog.resolution.isEnabled()
+
+
+def test_camera_diagnostics_show_distinct_rates_and_do_not_claim_hardware_latency(window):
+    gaze = prepare(window)
+    gaze.message(
+        dict(
+            type="diagnostics",
+            camera_read_hz=30.0,
+            inference_hz=20.0,
+            sample_age_ms=55.0,
+            queue_ms=5.0,
+            processing_ms=50.0,
+            preview_hz_limit=10,
+        )
+    )
+    assert "读帧 30.0" in gaze.dialog.camera_metrics.text()
+    assert "推理 20.0" in gaze.dialog.camera_metrics.text()
+    assert "55 ms" in gaze.dialog.camera_metrics.text()
+    assert "不含" in gaze.dialog.camera_metrics.toolTip()
+
+
+def test_small_setup_keeps_action_buttons_visible_and_settings_scrollable(window, app):
+    gaze = prepare(window)
+    gaze.dialog.resize(530, 620)
+    app.processEvents()
+    scroll = gaze.dialog.findChild(QScrollArea)
+    assert scroll is not None and scroll.verticalScrollBar().maximum() > 0
+    for button in (gaze.dialog.connect_button, gaze.dialog.calibrate, gaze.dialog.report):
+        bottom = button.mapTo(gaze.dialog, QPoint(0, button.height())).y()
+        assert bottom <= gaze.dialog.height()
+    scroll.ensureWidgetVisible(gaze.dialog.threshold)
+    assert scroll.verticalScrollBar().value() > 0
 
 
 def test_sampling_timeout_retries_same_point_instead_of_fitting_bad_data(window, app):
@@ -381,7 +444,8 @@ def test_process_protocol_error_does_not_break_manual_annotation(window):
 
 
 @pytest.mark.parametrize(
-    "protocol,clock", [(1, "monotonic_ns"), (2, "perf_counter_ns"), (3, "monotonic_ns"), (3, None)]
+    "protocol,clock",
+    [(1, "monotonic_ns"), (2, "perf_counter_ns"), (3, "perf_counter_ns"), (4, None)],
 )
 def test_main_rejects_old_or_mismatched_clock_domain(window, protocol, clock):
     with pytest.raises(ValueError, match="计时时钟"):
@@ -393,7 +457,7 @@ def test_external_process_handshake_and_shutdown_without_camera(window, app, tmp
     worker = tmp_path / "fake_worker.py"
     worker.write_text(
         "import json,sys\n"
-        "print(json.dumps({'type':'ready','protocol':3,'clock':'perf_counter_ns',"
+        "print(json.dumps({'type':'ready','protocol':4,'clock':'perf_counter_ns',"
         "'backend':'test'}), flush=True)\n"
         "for line in sys.stdin:\n"
         "    command=json.loads(line)['command']\n"
@@ -451,7 +515,7 @@ def test_bundled_runtime_hides_python_and_ignores_stale_settings(window, monkeyp
     monkeypatch.setattr(QProcess, "start", lambda self, *args: launches.append(args))
     program.write_text("placeholder")
     gaze.connect_camera()
-    assert launches == [(str(program), ["--camera", "0"])]
+    assert launches == [(str(program), ["--camera", "0", "--resolution", "1280x720"])]
     environment = gaze.process.processEnvironment()
     assert environment.value("PYINSTALLER_RESET_ENVIRONMENT") == "1"
     assert not environment.contains("PYTHONHOME") and not environment.contains("PYTHONPATH")
@@ -477,7 +541,7 @@ def test_installation_probe_uses_same_private_process_environment(window, monkey
         "ok": True,
         "frozen": True,
         "camera_opened": False,
-        "protocol": 3,
+        "protocol": 4,
         "clock": "perf_counter_ns",
     }
     calls = []

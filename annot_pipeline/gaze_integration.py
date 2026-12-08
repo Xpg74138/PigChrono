@@ -15,6 +15,7 @@ from PySide6.QtWidgets import QApplication, QFileDialog
 
 from annot_pipeline import __version__
 from annot_pipeline.gaze_data import (
+    QUALITY_LABELS,
     DisplayHistory,
     GazeSession,
     digest,
@@ -59,6 +60,8 @@ class GazeController(QObject):
         self.last_sequence = None
         self.last_sample_ns = None
         self.last_tracking_valid = False
+        self.last_quality_ui_ns = 0
+        self.last_quality_issues = []
         self.worker_path = Path(__file__).with_name("gaze_worker.py")
         self.last_revision = None
         self.timer = QTimer(self)
@@ -121,7 +124,7 @@ class GazeController(QObject):
         ui = self.dialog
         ui.status.setText(self.state)
         busy = bool(self.phase or recording)
-        for field in (ui.python, ui.camera, ui.screen):
+        for field in (ui.python, ui.camera, ui.resolution, ui.screen):
             field.setEnabled(self.process is None)
         ui.annotator.setEnabled(not busy)
         ui.threshold.setEnabled(not busy)
@@ -181,7 +184,7 @@ class GazeController(QObject):
         self.process.start(
             str(program),
             ([] if bundled else ["-u", str(self.worker_path)])
-            + ["--camera", str(ui.camera.value())],
+            + ["--camera", str(ui.camera.value()), "--resolution", ui.resolution.currentData()],
         )
         self.set_state("正在连接摄像头…")
         self.timeout.start()
@@ -234,7 +237,7 @@ class GazeController(QObject):
             not result.get("ok")
             or not result.get("frozen")
             or result.get("camera_opened") is not False
-            or result.get("protocol") != 3
+            or result.get("protocol") != 4
             or result.get("clock") != "perf_counter_ns"
         ):
             raise RuntimeError("内置眼动后端检查结果无效。")
@@ -278,11 +281,18 @@ class GazeController(QObject):
     def message(self, message):
         kind = message["type"]
         if kind == "ready":
-            if message.get("protocol") != 3 or message.get("clock") != "perf_counter_ns":
+            if message.get("protocol") != 4 or message.get("clock") != "perf_counter_ns":
                 raise ValueError("眼动协议或计时时钟不一致，请重新构建或安装完整眼动组件。")
             self.backend = message
             self.ready = True
             self.timeout.stop()
+            if self.dialog:
+                self.dialog.quality.setText(
+                    f"实际画面 · {message.get('camera_width', '?'):g}×"
+                    f"{message.get('camera_height', '?'):g} · 请保持正面光照和头部稳定"
+                    if isinstance(message.get("camera_width"), (int, float))
+                    else "采样质量 · 等待摄像头画面"
+                )
             self.set_state("已连接 · 请开始校准")
         elif kind == "error":
             self.fail(message["message"])
@@ -295,6 +305,13 @@ class GazeController(QObject):
             self.send("preview", enabled=True)
             self.calibrated = bool(message["ok"])
             self.backend["calibration"] = message
+            details = message.get("details", {})
+            if self.dialog and details.get("mapping"):
+                name = "原始坐标仿射" if details["mapping"] == "raw-affine" else "高维特征岭回归"
+                self.dialog.metrics.setText(
+                    f"校准选择 · {name} · 校准点留一误差 "
+                    f"{details['cv_error_normalized'] * 100:.2f}%（非独立验证）"
+                )
             self.set_state(
                 "校准拟合完成 · 请进行独立验证"
                 if self.calibrated
@@ -304,6 +321,16 @@ class GazeController(QObject):
             self.target_dialog.sample_progress(message.get("target_id"), message["accepted"])
         elif kind == "sample":
             self.sample(message)
+        elif kind == "diagnostics":
+            values = {key: value for key, value in message.items() if key != "type"}
+            self.backend["diagnostics"] = values
+            if self.dialog:
+                self.dialog.camera_metrics.setText(
+                    f"读帧 {values['camera_read_hz']:.1f} Hz · "
+                    f"推理 {values['inference_hz']:.1f} Hz · "
+                    f"读取后耗时 {values['sample_age_ms']:.0f} ms"
+                )
+            self.log_event("camera_diagnostics", **values)
 
     def monitor_signature(self):
         if self.monitor is None:
@@ -340,7 +367,11 @@ class GazeController(QObject):
         self.send("preview", enabled=False)
         if mode == "calibration":
             self.calibrated = False
-            self.send("begin_calibration", point_count=self.dialog.point_count.currentData())
+            self.send(
+                "begin_calibration",
+                point_count=self.dialog.point_count.currentData(),
+                screen_size=self.screen_rect[2:],
+            )
         elif not self.calibrated:
             self.phase = None
             return
@@ -415,6 +446,11 @@ class GazeController(QObject):
             and self.validation_ending
             and self.last_capture_ns >= self.validation_ending
         )
+        self.validation["calibration"] = self.backend.get("calibration", {})
+        self.validation["camera_resolution"] = [
+            self.backend.get("camera_width"),
+            self.backend.get("camera_height"),
+        ]
         self.phase = None
         self.validation_ending = self.validation_deadline = None
         self.send("preview", enabled=True)
@@ -461,6 +497,19 @@ class GazeController(QObject):
         self.last_sequence, self.last_sample_ns = sequence, time.perf_counter_ns()
         self.last_capture_ns = timestamp
         self.last_tracking_valid = bool(sample.get("valid"))
+        issues = sample.get("quality_issues", [])
+        self.last_quality_issues = issues
+        if self.target_dialog and self.phase:
+            self.target_dialog.sample_quality(issues)
+        now = time.perf_counter_ns()
+        if self.dialog and now - self.last_quality_ui_ns >= 200_000_000:
+            self.last_quality_ui_ns = now
+            summary = "；".join(QUALITY_LABELS.get(issue, issue) for issue in issues[:2])
+            width, height = self.backend.get("camera_width"), self.backend.get("camera_height")
+            resolution = f"{width:g}×{height:g} · " if width and height else ""
+            self.dialog.quality.setText(
+                resolution + ("⚠ " + summary if summary else "✓ 采样质量正常")
+            )
         if self.phase == "validation":
             target = next(
                 (
@@ -713,7 +762,12 @@ class GazeController(QObject):
                     if self.paused
                     else "记录中"
                     if self.last_tracking_valid
-                    else "记录中 · 追踪丢失"
+                    else "记录中 · "
+                    + (
+                        QUALITY_LABELS.get(self.last_quality_issues[0], "追踪丢失")
+                        if self.last_quality_issues
+                        else "追踪丢失"
+                    )
                 )
 
     def disconnect_camera(self):
@@ -738,6 +792,9 @@ class GazeController(QObject):
         self.validation_ending = self.validation_deadline = None
         if self.dialog:
             self.dialog.preview.setText("摄像头未启用")
+            self.dialog.quality.setText("采样质量 · 未连接")
+            self.dialog.camera_metrics.setText("读帧 / 推理速率 · 未连接")
+        self.last_quality_issues = []
         self.set_state("未连接")
 
     def fail(self, message):

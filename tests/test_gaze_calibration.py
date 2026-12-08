@@ -70,3 +70,38 @@ def test_ridge_equalizes_targets_despite_different_dwell_times():
         np.linalg.norm(np.asarray(other.predict(np.asarray([0.4, 0.7]) @ projection)[1]) - expected)
         < 0.01
     )
+
+
+def test_selection_prefers_raw_affine_when_other_features_are_nuisance_noise():
+    rng = np.random.default_rng(25)
+    labels = np.repeat(np.asarray(CALIBRATION_POINTS), 36, axis=0)
+    features = rng.normal(size=(len(labels), 258))
+    features[:, :2] = labels * [1.4, 0.7] + [0.2, -0.1] + rng.normal(scale=0.002, size=labels.shape)
+    calibration = RidgeCalibration()
+    assert calibration.calibrate(
+        features, labels, np.repeat(np.arange(13), 36), screen_size=(1536, 960)
+    )[0]
+    assert calibration.details["mapping"] == "raw-affine"
+    assert calibration.details["fitted_feature_count"] == 2
+    assert {score["mapping"] for score in calibration.details["candidate_scores"]} == {
+        "raw-affine",
+        "feature-ridge",
+    }
+    assert calibration.details["selection_metric"].startswith("held-calibration-target")
+    assert calibration.predict([1, 2]) == (False, None)
+
+
+def test_selection_keeps_feature_mapping_when_raw_model_coordinates_collapse():
+    features, labels, ids, projection = calibration_data()
+    features[:, :2] = 0
+    projection[:, :2] = 0
+    calibration = RidgeCalibration()
+    assert calibration.calibrate(features, labels, ids)[0]
+    assert calibration.details["mapping"] == "feature-ridge"
+    for point in VALIDATION_POINTS:
+        assert (
+            np.linalg.norm(
+                np.asarray(calibration.predict(np.asarray(point) @ projection)[1]) - point
+            )
+            < 0.02
+        )

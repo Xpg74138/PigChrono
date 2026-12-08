@@ -4,11 +4,13 @@ import subprocess
 import sys
 import threading
 import time
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from annot_pipeline import gaze_worker
 from annot_pipeline.gaze_worker import Backend, check_native_libraries, clock_fields, finite_pair
 
 
@@ -90,6 +92,12 @@ def fake_backend(calibrated=False):
     backend.point_count = 13
     backend.sequence = 0
     backend.preview = False
+    backend.quality = SimpleNamespace(
+        evaluate=lambda *_args, **_kwargs: dict(issues=[], metrics={}, calibration_usable=True),
+        history=[],
+        reset_reference=lambda: None,
+    )
+    backend.quality_rejected = Counter()
     backend.calibrating = True
     backend.calibration = SimpleNamespace(
         has_calibrated=calibrated, predict=lambda *_: (False, [0, 0])
@@ -112,6 +120,12 @@ def fake_backend(calibrated=False):
         return True, object()
 
     backend.camera = SimpleNamespace(read=read)
+
+    def latest():
+        ok, frame = backend.camera.read()
+        return (frame, time.perf_counter_ns(), time.time_ns(), 1) if ok else None
+
+    backend.frames = SimpleNamespace(read=latest)
     records = []
     backend.emit = records.append
     return backend, records
@@ -194,6 +208,112 @@ def test_fit_rejects_under_sampled_calibration():
     assert records == [{"type": "calibrated", "ok": False, "point_counts": [0] * 13}]
 
 
+def test_quality_rejections_are_explained_and_never_enter_calibration():
+    backend, records = fake_backend()
+    backend.quality.evaluate = lambda *_args, **_kwargs: dict(
+        issues=["head_changed"], metrics={"eye_sharpness": 25}, calibration_usable=False
+    )
+    now = time.perf_counter_ns()
+    backend.targets = [dict(from_ns=now - 10**9, until_ns=now + 10**9, xy=[0.2, 0.3], index=0)]
+    backend.capture()
+    sample = next(record for record in records if record["type"] == "sample")
+    assert not backend.features and not sample["valid"]
+    assert sample["quality_issues"] == ["head_changed"]
+    assert sample["quality_metrics"]["eye_sharpness"] == 25
+    assert backend.quality_rejected == {"head_changed": 1}
+
+
+def test_camera_reports_actual_resolution_instead_of_assuming_requested_size(monkeypatch):
+    settings = {}
+    camera = SimpleNamespace(
+        isOpened=lambda: True,
+        set=lambda key, value: settings.update({key: value}),
+        get=lambda key: {1: 640, 2: 480}.get(key, 0),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "cv2",
+        SimpleNamespace(
+            VideoCapture=lambda _: camera,
+            CAP_PROP_FRAME_WIDTH=1,
+            CAP_PROP_FRAME_HEIGHT=2,
+            CAP_PROP_FPS=3,
+            CAP_PROP_BUFFERSIZE=4,
+        ),
+    )
+    monkeypatch.setattr(gaze_worker, "load_models", lambda: (object(), object()))
+    monkeypatch.setattr(gaze_worker.importlib.metadata, "version", lambda _: "test")
+    monkeypatch.setattr(
+        gaze_worker.threading, "Thread", lambda **_: SimpleNamespace(start=lambda: None)
+    )
+    records = []
+    Backend(0, records.append, resolution="1920x1080")
+    ready = records[-1]
+    assert [settings[1], settings[2]] == [1920, 1080]
+    assert ready["camera_resolution_requested"] == [1920, 1080]
+    assert [ready["camera_width"], ready["camera_height"]] == [640, 480]
+    assert ready["protocol"] == 4
+
+
+def test_latest_frame_discards_backlog_and_keeps_original_capture_timestamp():
+    # No physical device: prefill the buffer as if inference missed two frames.
+    frames = gaze_worker.LatestCameraFrame.__new__(gaze_worker.LatestCameraFrame)
+    frames.condition = threading.Condition()
+    frames.stopped = threading.Event()
+    frames.error = None
+    frames.consumed, frames.sequence = 1, 3
+    frames.latest = ("newest frame", 123456789, 987654321, 3)
+    assert frames.read() == ("newest frame", 123456789, 987654321, 3)
+    assert frames.consumed == 3
+    frames.stopped.set()
+    assert frames.read() is None
+
+
+def test_camera_reader_failure_is_reported_to_inference_not_silently_reused():
+    frames = gaze_worker.LatestCameraFrame.__new__(gaze_worker.LatestCameraFrame)
+    frames.condition = threading.Condition()
+    frames.stopped = threading.Event()
+    frames.error = RuntimeError("camera disconnected")
+    with pytest.raises(RuntimeError, match="disconnected"):
+        frames.read()
+
+
+def test_capture_producer_keeps_latest_frame_without_unbounded_queue():
+    frames = gaze_worker.LatestCameraFrame.__new__(gaze_worker.LatestCameraFrame)
+    frames.condition = threading.Condition()
+    frames.stopped = threading.Event()
+    frames.latest, frames.error = None, None
+    frames.sequence = frames.consumed = 0
+    produced = []
+
+    def read():
+        produced.append(len(produced) + 1)
+        if len(produced) == 3:
+            frames.stopped.set()
+        return True, produced[-1]
+
+    frames.camera = SimpleNamespace(read=read)
+    before = time.perf_counter_ns()
+    frames.run()
+    after = time.perf_counter_ns()
+    assert frames.sequence == 3 and frames.latest[0] == 3
+    assert before <= frames.latest[1] <= after
+
+
+def test_capture_rates_distinguish_reading_inference_and_preview_with_software_timing():
+    performance = gaze_worker.CaptureDiagnostics()
+    result = None
+    for index in range(11):
+        captured = index * 100_000_000
+        result = performance.observe(
+            captured, captured + 5_000_000, captured + 55_000_000, 1 + 3 * index
+        )
+    assert result["camera_read_hz"] == 30
+    assert result["inference_hz"] == 10
+    assert result["queue_ms"] == 5 and result["processing_ms"] == 50
+    assert result["sample_age_ms"] == 55 and result["preview_hz_limit"] == 10
+
+
 def test_worker_protocol_emits_json_without_third_party_imports(tmp_path):
     # Importing the standalone adapter itself must not initialize models or cameras.
     worker = Path(__file__).resolve().parents[1] / "annot_pipeline/gaze_worker.py"
@@ -219,7 +339,7 @@ def test_native_and_python_debug_output_cannot_corrupt_protocol(tmp_path):
         "module=importlib.util.module_from_spec(spec)\n"
         "spec.loader.exec_module(module)\n"
         "class Dummy:\n"
-        "    def __init__(self, camera, emit):\n"
+        "    def __init__(self, camera, emit, **kwargs):\n"
         "        os.write(1,b'native debug\\n')\n"
         "        print('python debug')\n"
         "        emit({'type':'ready','protocol':1})\n"

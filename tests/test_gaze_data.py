@@ -111,6 +111,23 @@ def test_validation_keeps_all_sample_errors_and_reports_spatial_bias():
     assert all(point["predicted"][0] > point["target"][0] for point in result["points"])
 
 
+def test_quality_rejections_remain_in_validity_denominator_and_report():
+    samples = [
+        dict(point=i, screen_norm_xy=point, valid=True)
+        for i, point in enumerate(VALIDATION_POINTS)
+        for _ in range(10)
+    ]
+    samples += [
+        dict(point=i, screen_norm_xy=None, valid=False, quality_issues=["head_changed"])
+        for i in range(5)
+        for _ in range(10)
+    ]
+    result = validation_result(samples, [1536, 960])
+    assert result["valid_ratio"] == 0.5 and not result["passed"]
+    assert result["quality_rejected_counts"] == {"head_changed": 50}
+    assert result["median_error_percent"] == 0
+
+
 def test_physical_error_uses_measured_sizes_and_distance_not_logical_pixels():
     samples = [
         dict(point=index, screen_norm_xy=[target[0] + 0.1, target[1]], valid=True)

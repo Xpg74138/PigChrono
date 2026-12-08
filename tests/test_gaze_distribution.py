@@ -120,7 +120,8 @@ def test_backend_check_refuses_non_success_or_camera_access(monkeypatch, tmp_pat
 
 
 @pytest.mark.parametrize(
-    "protocol,clock", [(1, "perf_counter_ns"), (2, "perf_counter_ns"), (3, "monotonic_ns")]
+    "protocol,clock",
+    [(1, "perf_counter_ns"), (2, "perf_counter_ns"), (3, "perf_counter_ns"), (4, "monotonic_ns")],
 )
 def test_installer_check_rejects_old_timing_protocol(tmp_path, monkeypatch, protocol, clock):
     from types import SimpleNamespace

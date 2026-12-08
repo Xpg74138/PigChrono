@@ -23,6 +23,24 @@ CALIBRATION_POINTS = [(x, y) for y in (0.1, 0.5, 0.9) for x in (0.1, 0.5, 0.9)] 
     (0.75, 0.75),
 ]
 VALIDATION_POINTS = [(0.2, 0.3), (0.7, 0.2), (0.8, 0.7), (0.3, 0.8), (0.55, 0.6)]
+QUALITY_LABELS = {
+    "face_missing": "未检测到人脸",
+    "landmarks_missing": "面部关键点异常",
+    "tracking_or_features": "追踪失败",
+    "blink_or_closed_eye": "眨眼 / 闭眼",
+    "face_too_small": "脸部过小，请靠近一些",
+    "face_too_large": "脸部过大，请后移一些",
+    "eyes_too_small": "眼部像素不足",
+    "eye_out_of_frame": "眼部超出画面",
+    "image_blurred": "眼部画面模糊",
+    "image_dark": "光线过暗",
+    "image_overexposed": "眼部过曝",
+    "head_tilted": "头部倾斜过大",
+    "stabilizing": "等待头部稳定",
+    "head_moving": "头部正在移动",
+    "head_changed": "头位偏离校准位置，请恢复或重新校准",
+    "fixation_unstable": "视线尚未稳定，请继续注视圆点",
+}
 
 
 def digest(value):
@@ -132,6 +150,11 @@ def validation_result(
         "median_error_degrees": median(angle_errors) if angle_errors else None,
         "p95_error_degrees": percentile(angle_errors, 0.95) if angle_errors else None,
         "angle_model": "2*atan(planar_error_cm/(2*distance_cm))" if physical_geometry else None,
+        "quality_rejected_counts": {
+            issue: sum(issue in sample.get("quality_issues", []) for sample in samples)
+            for issue in QUALITY_LABELS
+            if any(issue in sample.get("quality_issues", []) for sample in samples)
+        },
     }
     result["passed"] = bool(
         errors
