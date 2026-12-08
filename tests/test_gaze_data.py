@@ -1,4 +1,5 @@
 import json
+import math
 from pathlib import Path
 
 import pytest
@@ -92,6 +93,62 @@ def test_validation_is_held_out_and_requires_samples_at_every_target():
     assert not validation_result([dict(s, screen_norm_xy=[0, 0]) for s in samples], [1920, 1080])[
         "passed"
     ]
+
+
+def test_validation_keeps_all_sample_errors_and_reports_spatial_bias():
+    samples = []
+    for index, target in enumerate(VALIDATION_POINTS):
+        samples.extend(
+            dict(point=index, screen_norm_xy=[target[0] + 0.15, target[1]], valid=True)
+            for _ in range(25)
+        )
+        samples.extend(dict(point=index, screen_norm_xy=target, valid=True) for _ in range(10))
+    result = validation_result(samples, [1536, 960])
+    assert not result["passed"]
+    assert result["metric"] == "all-valid-samples-screen-diagonal-percent"
+    assert result["median_error_percent"] > 10
+    assert all(point["valid_count"] == 35 for point in result["points"])
+    assert all(point["predicted"][0] > point["target"][0] for point in result["points"])
+
+
+def test_physical_error_uses_measured_sizes_and_distance_not_logical_pixels():
+    samples = [
+        dict(point=index, screen_norm_xy=[target[0] + 0.1, target[1]], valid=True)
+        for index, target in enumerate(VALIDATION_POINTS)
+        for _ in range(10)
+    ]
+    geometry = dict(width_cm=48, height_cm=30, distance_cm=60)
+    report = validation_result(samples, [1536, 960], physical_geometry=geometry)
+    scaled = validation_result(samples, [3072, 1920], physical_geometry=geometry)
+    expected = math.degrees(2 * math.atan(4.8 / 120))
+    assert report["median_error_mm"] == pytest.approx(48)
+    assert report["median_error_degrees"] == pytest.approx(expected)
+    assert scaled["median_error_degrees"] == report["median_error_degrees"]
+    assert scaled["median_error_percent"] == report["median_error_percent"]
+    assert report["points"][0]["median_error_degrees"] == pytest.approx(expected)
+    closer = validation_result(
+        samples, [1536, 960], physical_geometry=dict(geometry, distance_cm=30)
+    )
+    assert closer["median_error_degrees"] > report["median_error_degrees"] * 1.9
+    unspecified = validation_result(samples, [1536, 960])
+    assert unspecified["physical_geometry"] is None and unspecified["median_error_degrees"] is None
+    assert unspecified["passed"] == report["passed"]
+
+
+@pytest.mark.parametrize(
+    "geometry",
+    [
+        {},
+        [],
+        dict(width_cm=48, height_cm=30),
+        dict(width_cm=0, height_cm=30, distance_cm=60),
+        dict(width_cm=48, height_cm=30, distance_cm=float("nan")),
+        dict(width_cm=True, height_cm=30, distance_cm=60),
+    ],
+)
+def test_invalid_physical_geometry_is_not_replaced_by_invented_defaults(geometry):
+    with pytest.raises(ValueError):
+        validation_result([], [1536, 960], physical_geometry=geometry)
 
 
 def test_session_flushes_jsonl_and_preserves_source_files(tmp_path):

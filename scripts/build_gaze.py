@@ -34,6 +34,8 @@ def build_command(output: Path, python: Path) -> list[str]:
         "--clean",
         "--onedir",
         "--console",
+        "--paths",
+        str(ROOT),
         "--name",
         "PigChronoGaze",
         "--distpath",
@@ -184,7 +186,7 @@ def smoke_runtime(program: Path):
         len(lines) != 1
         or not lines[0].get("ok")
         or lines[0].get("camera_opened") is not False
-        or lines[0].get("protocol") != 2
+        or lines[0].get("protocol") != 3
         or lines[0].get("clock") != "perf_counter_ns"
     ):
         raise RuntimeError(f"内置眼动后端返回无效检查结果：{lines}")

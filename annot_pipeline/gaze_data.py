@@ -16,7 +16,12 @@ from pathlib import Path
 from statistics import median
 
 SCHEMA = "pig-gaze/1.0"
-CALIBRATION_POINTS = [(x, y) for y in (0.1, 0.5, 0.9) for x in (0.1, 0.5, 0.9)]
+CALIBRATION_POINTS = [(x, y) for y in (0.1, 0.5, 0.9) for x in (0.1, 0.5, 0.9)] + [
+    (0.25, 0.25),
+    (0.75, 0.25),
+    (0.25, 0.75),
+    (0.75, 0.75),
+]
 VALIDATION_POINTS = [(0.2, 0.3), (0.7, 0.2), (0.8, 0.7), (0.3, 0.8), (0.55, 0.6)]
 
 
@@ -41,20 +46,76 @@ def percentile(values, fraction):
     return values[first] + (values[math.ceil(position)] - values[first]) * (position - first)
 
 
-def validation_result(samples, screen_size, max_error_percent=3.0):
+def validation_result(
+    samples, screen_size, max_error_percent=3.0, *, targets=None, physical_geometry=None
+):
     """Independent held-out targets; errors are fractions of the screen diagonal."""
     diagonal = math.hypot(*screen_size)
-    errors, counts, total = [], [], 0
+    if physical_geometry is not None:
+        if not isinstance(physical_geometry, dict):
+            raise ValueError("屏幕物理参数须包含宽、高和眼屏距离（cm）。")
+        keys = ("width_cm", "height_cm", "distance_cm")
+        if any(
+            isinstance(physical_geometry.get(key), bool)
+            or not isinstance(physical_geometry.get(key), (int, float))
+            or not math.isfinite(physical_geometry[key])
+            or physical_geometry[key] <= 0
+            for key in keys
+        ):
+            raise ValueError("屏幕宽、高和眼屏距离须为正数（cm）。")
+        physical_geometry = {key: float(physical_geometry[key]) for key in keys}
+    physical_errors, angle_errors = [], []
+    errors, counts, total, points = [], [], 0, []
     for index, target in enumerate(VALIDATION_POINTS):
+        target = (targets or {}).get(index, target)
         group = [s for s in samples if s.get("point") == index]
         total += len(group)
         valid = [p for s in group if (p := xy(s.get("screen_norm_xy"))) and s.get("valid")]
         counts.append(len(valid))
-        errors.extend(
+        point_errors = [
             math.hypot((p[0] - target[0]) * screen_size[0], (p[1] - target[1]) * screen_size[1])
             / diagonal
             * 100
             for p in valid
+        ]
+        errors.extend(point_errors)
+        predicted = [median(p[axis] for p in valid) for axis in (0, 1)] if valid else None
+        point_median = median(point_errors) if point_errors else None
+        point_p95 = percentile(point_errors, 0.95) if point_errors else None
+        points.append(
+            dict(
+                index=index,
+                target=list(target),
+                predicted=predicted,
+                valid_count=len(valid),
+                total_count=len(group),
+                median_error_percent=point_median,
+                p95_error_percent=point_p95,
+                passed=bool(
+                    len(valid) >= 8
+                    and point_p95 is not None
+                    and point_p95 <= 2 * max_error_percent
+                    and point_median <= max_error_percent
+                ),
+            )
+        )
+        millimeters, degrees = [], []
+        if physical_geometry:
+            for point in valid:
+                error_cm = math.hypot(
+                    (point[0] - target[0]) * physical_geometry["width_cm"],
+                    (point[1] - target[1]) * physical_geometry["height_cm"],
+                )
+                millimeters.append(error_cm * 10)
+                degrees.append(
+                    math.degrees(2 * math.atan2(error_cm, 2 * physical_geometry["distance_cm"]))
+                )
+        physical_errors.extend(millimeters)
+        angle_errors.extend(degrees)
+        points[-1].update(
+            median_error_mm=median(millimeters) if millimeters else None,
+            median_error_degrees=median(degrees) if degrees else None,
+            p95_error_degrees=percentile(degrees, 0.95) if degrees else None,
         )
     result = {
         "point_valid_counts": counts,
@@ -63,6 +124,14 @@ def validation_result(samples, screen_size, max_error_percent=3.0):
         "p95_error_percent": percentile(errors, 0.95) if errors else None,
         "max_error_percent": max_error_percent,
         "passed": False,
+        "points": points,
+        "metric": "all-valid-samples-screen-diagonal-percent",
+        "physical_geometry": physical_geometry,
+        "median_error_mm": median(physical_errors) if physical_errors else None,
+        "p95_error_mm": percentile(physical_errors, 0.95) if physical_errors else None,
+        "median_error_degrees": median(angle_errors) if angle_errors else None,
+        "p95_error_degrees": percentile(angle_errors, 0.95) if angle_errors else None,
+        "angle_model": "2*atan(planar_error_cm/(2*distance_cm))" if physical_geometry else None,
     }
     result["passed"] = bool(
         errors

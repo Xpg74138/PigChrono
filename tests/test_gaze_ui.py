@@ -8,8 +8,8 @@ from PySide6.QtTest import QTest
 from test_workbench import app as app
 from test_workbench import window as window
 
-from annot_pipeline.gaze_data import digest
-from annot_pipeline.gaze_ui import TargetDialog, TraceReplayDialog
+from annot_pipeline.gaze_data import VALIDATION_POINTS, digest, validation_result
+from annot_pipeline.gaze_ui import TargetDialog, TraceReplayDialog, ValidationReportDialog
 
 
 @pytest.fixture(autouse=True)
@@ -176,6 +176,153 @@ def test_calibration_escape_cancels_without_annotation_shortcuts(window, app):
     assert not window.paths()["annotations"].exists()
 
 
+def test_manual_target_waits_for_confirmation_and_real_sample_count(window, app):
+    gaze = prepare(window)
+    gaze.start_targets("calibration")
+    app.processEvents()
+    dialog = gaze.target_dialog
+    assert len(dialog.points) == 13 and dialog.manual
+    assert dialog.current_target is None
+    dialog.painted_ns = time.perf_counter_ns() - 1_100_000_000
+    dialog.tick()
+    assert dialog.stage == "ready" and dialog.current_target is None
+    QTest.keyClick(dialog, Qt.Key_Space)
+    target = dict(dialog.current_target)
+    assert target["from_ns"] > time.perf_counter_ns()
+    position = dialog.mapToGlobal(dialog.center().toPoint())
+    rect = gaze.monitor.geometry()
+    assert target["xy"] == [
+        (position.x() - rect.x()) / rect.width(),
+        (position.y() - rect.y()) / rect.height(),
+    ]
+    dialog.current_target["from_ns"] = time.perf_counter_ns() - 2_000_000_000
+    dialog.sample_progress(target["target_id"], 8)
+    dialog.tick()
+    assert dialog.index == 0
+    dialog.sample_progress("stale-target", 100)
+    assert dialog.accepted == 8
+    dialog.sample_progress(target["target_id"], 24)
+    dialog.tick()
+    assert dialog.index == 1 and dialog.current_target is None
+    dialog.reject()
+
+
+def test_sampling_timeout_retries_same_point_instead_of_fitting_bad_data(window, app):
+    gaze = prepare(window)
+    gaze.start_targets("calibration")
+    app.processEvents()
+    dialog = gaze.target_dialog
+    dialog.stage = "ready"
+    dialog.begin_sampling()
+    token = dialog.current_target["target_id"]
+    dialog.current_target["until_ns"] = time.perf_counter_ns() - 1
+    dialog.sample_progress(token, 3)
+    dialog.tick()
+    assert dialog.stage == "retry" and dialog.index == 0
+    QTest.keyClick(dialog, Qt.Key_Space)
+    app.processEvents()
+    assert dialog.stage == "settling" and dialog.index == 0
+    assert dialog.current_target is None
+    dialog.reject()
+
+
+def test_target_uses_actual_global_logical_geometry_not_assumed_fullscreen(window, app):
+    dialog = TargetDialog(window.screen(), "calibration", window)
+    rect = window.screen().geometry()
+    dialog.setGeometry(rect.x() + 50, rect.y() + 50, rect.width() // 2, rect.height() // 2)
+    dialog.show()
+    app.processEvents()
+    dialog.stage = "ready"
+    dialog.begin_sampling()
+    expected = dialog.mapToGlobal(dialog.center().toPoint())
+    assert dialog.current_target["xy"] == [
+        (expected.x() - rect.x()) / rect.width(),
+        (expected.y() - rect.y()) / rect.height(),
+    ]
+    assert dialog.current_target["xy"] != list(dialog.points[dialog.order[0]])
+    dialog.reject()
+
+
+def test_validation_waits_for_capture_watermark_and_keeps_tail_samples(window):
+    gaze = prepare(window)
+    gaze.phase = "validation"
+    gaze.validation = None
+    now = time.perf_counter_ns()
+    gaze.validation_windows = [
+        dict(index=index, xy=list(point), from_ns=now - 100, until_ns=now)
+        for index, point in enumerate(VALIDATION_POINTS)
+    ]
+    # Supply disjoint windows so late samples can be attributed unambiguously.
+    for index, target in enumerate(gaze.validation_windows):
+        target.update(from_ns=now + index * 1000, until_ns=now + (index + 1) * 1000)
+    gaze.targets_completed()
+    assert gaze.phase == "validation" and gaze.validation is None
+    for index, point in enumerate(VALIDATION_POINTS):
+        for offset in range(10):
+            gaze.sample(
+                dict(
+                    sequence=index * 10 + offset + 1,
+                    capture_ns=now + index * 1000 + offset,
+                    valid=True,
+                    screen_norm_xy=point,
+                )
+            )
+    assert gaze.phase == "validation"
+    gaze.sample(dict(sequence=51, capture_ns=now + 5000, valid=False, screen_norm_xy=None))
+    assert gaze.phase is None and gaze.validation["passed"]
+    assert gaze.validation["tail_complete"]
+    assert gaze.validation["point_valid_counts"] == [10] * 5
+
+
+def test_validation_report_shows_all_points_without_changing_gate_or_annotations(window, app):
+    gaze = prepare(window)
+    samples = [
+        dict(point=index, screen_norm_xy=[point[0] + 0.1, point[1]], valid=True)
+        for index, point in enumerate(VALIDATION_POINTS)
+        for _ in range(10)
+    ]
+    gaze.validation = validation_result(samples, gaze.screen_rect[2:])
+    before = window.paths()["annotations"].exists()
+    gaze.show_validation_report()
+    app.processEvents()
+    assert isinstance(gaze.validation_report, ValidationReportDialog)
+    assert gaze.validation_report.isVisible()
+    assert not gaze.validation["passed"] and gaze.dialog.threshold.value() == 3
+    assert window.paths()["annotations"].exists() == before
+    gaze.validation_report.close()
+
+
+def test_physical_inputs_are_optional_and_partial_values_stop_calibration(window):
+    gaze = prepare(window)
+    assert gaze.dialog.physical_geometry() is None
+    gaze.dialog.screen_width_cm.setValue(48)
+    gaze.start_targets("calibration")
+    assert gaze.phase is None and "完整填写" in gaze.state
+    gaze.dialog.screen_height_cm.setValue(30)
+    gaze.dialog.eye_distance_cm.setValue(60)
+    assert gaze.dialog.physical_geometry() == dict(width_cm=48, height_cm=30, distance_cm=60)
+    assert not gaze.calibrated and gaze.validation is None
+    gaze.dialog.screen.addItem("另一个显示器", window.screen())
+    gaze.dialog.screen.setCurrentIndex(1)
+    assert gaze.dialog.physical_geometry() is None
+
+
+def test_physical_geometry_is_saved_with_gaze_session_metadata(window):
+    gaze = prepare(window)
+    for field, value in (
+        (gaze.dialog.screen_width_cm, 48),
+        (gaze.dialog.screen_height_cm, 30),
+        (gaze.dialog.eye_distance_cm, 60),
+    ):
+        field.setValue(value)
+    gaze.calibrated, gaze.validation = True, {"passed": True}
+    gaze.start_recording()
+    session = gaze.session
+    gaze.finish_session("test", tail_complete=True)
+    metadata = json.loads((session.path / "session.json").read_text())
+    assert metadata["physical_geometry"] == dict(width_cm=48, height_cm=30, distance_cm=60)
+
+
 def test_camera_permission_revocation_stops_session(window):
     gaze = prepare(window)
     gaze.start_recording()
@@ -233,7 +380,9 @@ def test_process_protocol_error_does_not_break_manual_annotation(window):
     assert len(window.events) == 1
 
 
-@pytest.mark.parametrize("protocol,clock", [(1, "monotonic_ns"), (2, "monotonic_ns"), (2, None)])
+@pytest.mark.parametrize(
+    "protocol,clock", [(1, "monotonic_ns"), (2, "perf_counter_ns"), (3, "monotonic_ns"), (3, None)]
+)
 def test_main_rejects_old_or_mismatched_clock_domain(window, protocol, clock):
     with pytest.raises(ValueError, match="计时时钟"):
         window.gaze.message({"type": "ready", "protocol": protocol, "clock": clock})
@@ -244,7 +393,7 @@ def test_external_process_handshake_and_shutdown_without_camera(window, app, tmp
     worker = tmp_path / "fake_worker.py"
     worker.write_text(
         "import json,sys\n"
-        "print(json.dumps({'type':'ready','protocol':2,'clock':'perf_counter_ns',"
+        "print(json.dumps({'type':'ready','protocol':3,'clock':'perf_counter_ns',"
         "'backend':'test'}), flush=True)\n"
         "for line in sys.stdin:\n"
         "    command=json.loads(line)['command']\n"
@@ -328,7 +477,7 @@ def test_installation_probe_uses_same_private_process_environment(window, monkey
         "ok": True,
         "frozen": True,
         "camera_opened": False,
-        "protocol": 2,
+        "protocol": 3,
         "clock": "perf_counter_ns",
     }
     calls = []

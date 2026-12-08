@@ -43,9 +43,13 @@ Windows PowerShell：
 
 1. 打开帧目录，点击顶部“眼动”或按 `Ctrl+Shift+G`。
 2. 选择摄像头编号和标注显示器，填写匿名标注者编号。
+   如需毫米 / 视角误差，实测并填写屏幕可视区域宽、高及眼屏距离（cm）；宽高不含边框。
+   三项全部留空时仅报告百分比，不假设屏幕大小或观看距离。
 3. 勾选本机采集同意项，点击“连接摄像头”；预览中检查面部和双眼。
-4. 点击“九点校准”，保持坐姿和摄像头位置稳定，依次注视圆点。按 Esc 可取消。
-5. 点击“独立五点验证”。验证点不同于校准点；验证通过后可开始记录。
+4. 点击“开始校准”。默认 13 点（可选 9 点），保持头部稳定，注视圆点后按空格或点击圆点开始采样。
+   每点采足有效样本后前进；样本不足会停留，按空格重采。也可选择“自动采样”。Esc 取消。
+5. 点击“独立五点验证”。验证点不同于校准点，自动采样；通过后可开始记录。
+   “查看验证点位”显示目标、预测中位位置、逐点样本数与误差。
 6. 点击“开始记录”并正常观看、播放、暂停和标注。默认不显示注视点，以减少反馈干扰。
 7. 通过眼动面板暂停、继续或结束记录。结束时等待在途样本；断开摄像头会释放设备。
 
@@ -58,8 +62,20 @@ Windows PowerShell：
 
 ## 质量与时间
 
-- 每点先稳定注视 0.8 秒，再采样 1.5 秒；每个校准/验证点至少需要 8 个有效样本。
+- 每点先稳定注视 1 秒；确认后延迟 0.2 秒开始采样，至少持续 1.5 秒并收集 24 个有效样本。
+  低帧率时延长至最多 6 秒；不足时重采，不自动跳过。闭眼及非有限特征不进入校准拟合。
+- 使用标准化、逐点均衡的岭回归；按校准点留一交叉验证选择正则项，过滤点内明显异常特征。
+  参考[官方 Web 示例](https://github.com/GanchengZhu/GazeFollower2/blob/4003e98b3a831c6cba1ae62339e40d154d1dadc6/app.js)
+  的 13 点确认与岭回归思路，继续使用本地 GazeFollower 公开模型。
 - 独立验证有效率至少为 70%。默认中位误差不超过屏幕对角线的 3%，P95 不超过 6%；门限可配置。
+- 验证指标使用全部有效样本，每点至少 8 个；不选“最接近目标”的窗口，不用验证数据调整回归模型。
+  点位图中的预测位置是中位位置，表格误差仍来自全部样本。尾部样本按采集时间等待，最多 2 秒。
+- 校准目标按实际绘制位置转换为所选显示器的 Qt 逻辑归一坐标，不重复乘 Windows 缩放倍数。
+- 可选物理参数将归一化偏移转换为屏面毫米误差与近似视角误差：
+  `error_cm = hypot(dx_norm * width_cm, dy_norm * height_cm)`，
+  `error_deg = degrees(2 * atan(error_cm / (2 * distance_cm)))`。
+  视角是基于屏面偏移和实测视距的近似换算，不是眼球三维角度；默认通过门限仍按百分比计算。
+  这些参数保存在验证报告及会话元数据中；改变眼屏距离后须重新校准。
 - 校准拟合误差不是独立验证误差。门限用于数据质量筛选，不代表对实际精度的保证。
 - 采样使用摄像头读取后的软件单调时间戳，另外保留 UTC、推理完成和主进程接收时间。
 - 主程序、校准目标和眼动后端统一使用系统级高精度 `perf_counter_ns()`；Windows
@@ -134,8 +150,20 @@ python scripts/build_desktop.py --deb    # Ubuntu amd64
 Full desktop installers bundle a private gaze runtime and public models; no Python setup
 or first-use model download is needed. Open **Gaze** (`Ctrl+Shift+G`), select a camera
 and a display, and enter an anonymous participant ID. Explicit consent
-is required before opening the camera. Complete nine-point calibration and independent
+is required before opening the camera. Complete 13-point calibration (9 optional) and independent
 five-point validation, then start recording while annotating normally.
+
+Fixate, then confirm each calibration target with Space or a click. After a one-second
+settling period and 0.2-second confirmation delay, collect at least 24 usable samples
+over at least 1.5 seconds; extend to six seconds or retry instead of skipping bad points.
+Automatic confirmation is also available. Standardized, point-balanced ridge regression
+selects regularization by held-out calibration targets, never the validation points.
+The spatial report shows target/predicted locations and per-point sample counts/errors.
+Reported validation metrics use all valid samples, not a best-target/window selection.
+Optionally enter the measured visible display width/height and eye-to-screen distance,
+all in centimeters, for planar millimeter and approximate visual-angle errors. There
+are no invented physical-size/distance defaults; leave all three blank for percentage
+metrics only. Values are stored with the report/session. Percentage gates are unchanged.
 
 The held-out validation requires at least eight valid samples at each point, at least 70%
 valid samples overall, a median error within the configured screen-diagonal percentage,
@@ -149,7 +177,7 @@ gaze is retained with explicit flags, never clamped into an image or replaced by
 Rendering timestamps approximate presentation; they are not hardware exposure/scanout timestamps.
 All alignment timestamps use the system-wide high-resolution `perf_counter_ns()` clock,
 including the GUI, calibration targets and private backend. Clock implementation and
-resolution are recorded. Protocol 2 rejects older/coarse-clock workers; rebuild the backend
+resolution are recorded. Protocol 3 requires the current calibration worker; rebuild the backend
 after updating source. Existing recordings remain readable using their own relative timing.
 
 Sessions are stored beside frames under `<clip>__gaze/<session-id>/` as `session.json`,

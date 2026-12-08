@@ -87,6 +87,7 @@ def fake_backend(calibrated=False):
     backend.lock = threading.Lock()
     backend.stopped = threading.Event()
     backend.targets, backend.features, backend.labels, backend.point_ids = [], [], [], []
+    backend.point_count = 13
     backend.sequence = 0
     backend.preview = False
     backend.calibrating = True
@@ -124,7 +125,7 @@ def test_backend_uses_capture_time_and_never_falls_back_to_uncalibrated_gaze():
     ]
     backend.capture()
     assert backend.point_ids == [0] and backend.labels == [[0.1, 0.1]]
-    sample = records[0]
+    sample = next(record for record in records if record["type"] == "sample")
     assert sample["capture_ns"] <= sample["processed_ns"]
     assert sample["screen_norm_xy"] is None and not sample["valid"]
 
@@ -139,10 +140,58 @@ def test_calibration_does_not_collect_during_settling():
     assert not backend.features
 
 
+def test_face_alignment_receives_bgr_and_gaze_model_receives_rgb():
+    backend, _ = fake_backend()
+    bgr, rgb = object(), object()
+
+    def read():
+        backend.stopped.set()
+        return True, bgr
+
+    backend.camera.read = read
+    backend.cv2.cvtColor = lambda image, _: rgb if image is bgr else pytest.fail("Wrong source")
+    backend.alignment.detect = lambda _, image: (
+        None if image is bgr else pytest.fail("Double RGB conversion")
+    )
+    original = backend.estimator.detect
+    backend.estimator.detect = lambda image, face: (
+        original(image, face) if image is rgb else pytest.fail("Gaze model requires RGB")
+    )
+    backend.capture()
+
+
+def test_retry_removes_old_point_samples_and_windows_but_keeps_other_points():
+    backend, _ = fake_backend()
+    backend.features, backend.labels, backend.point_ids = [[1], [2]], [[0, 0], [1, 1]], [0, 1]
+    backend.targets = [dict(index=0, target_id="old"), dict(index=1, target_id="keep")]
+    backend.command(dict(command="target", index=0, target_id="new", from_ns=10, until_ns=20))
+    assert backend.features == [[2]] and backend.point_ids == [1]
+    assert [target["target_id"] for target in backend.targets] == ["keep", "new"]
+
+
+@pytest.mark.parametrize("closed", [True, False])
+def test_closed_eyes_and_nonfinite_features_are_not_calibration_samples(closed):
+    backend, records = fake_backend()
+    gaze = backend.estimator.detect(None, None)
+    if closed:
+        gaze.left_openness = 0
+    else:
+        gaze.features = [float("nan"), 1]
+    backend.estimator.detect = lambda *_: gaze
+    now = time.perf_counter_ns()
+    backend.targets = [
+        dict(from_ns=now - 1000000000, until_ns=now + 1000000000, xy=[0.1, 0.1], index=0)
+    ]
+    backend.capture()
+    assert not backend.features
+    sample = next(record for record in records if record["type"] == "sample")
+    assert not sample["valid"] and sample["quality_issues"]
+
+
 def test_fit_rejects_under_sampled_calibration():
     backend, records = fake_backend()
     backend.command({"command": "fit"})
-    assert records == [{"type": "calibrated", "ok": False, "point_counts": [0] * 9}]
+    assert records == [{"type": "calibrated", "ok": False, "point_counts": [0] * 13}]
 
 
 def test_worker_protocol_emits_json_without_third_party_imports(tmp_path):

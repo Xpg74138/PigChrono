@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import math
+import random
 import sys
 import time
+import uuid
 from bisect import bisect_right
 
 from PySide6.QtCore import QObject, QPointF, QRectF, QRunnable, Qt, QThreadPool, QTimer, Signal
@@ -12,16 +15,20 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
+    QDialogButtonBox,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
     QGridLayout,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QPushButton,
     QSlider,
     QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -64,9 +71,36 @@ class GazeSetupDialog(QDialog):
             )
         self.screen.setCurrentIndex(self.screen.findData(controller.window.screen()))
         form.addRow("标注显示器", self.screen)
+        dimensions = QHBoxLayout()
+        self.screen_width_cm = QDoubleSpinBox()
+        self.screen_height_cm = QDoubleSpinBox()
+        self.eye_distance_cm = QDoubleSpinBox()
+        for field in (self.screen_width_cm, self.screen_height_cm, self.eye_distance_cm):
+            field.setRange(0, 300)
+            field.setDecimals(1)
+            field.setSuffix(" cm")
+            field.setSpecialValueText("未填写")
+            field.setSingleStep(0.5)
+        for name, field in (("宽", self.screen_width_cm), ("高", self.screen_height_cm)):
+            dimensions.addWidget(QLabel(name))
+            dimensions.addWidget(field, 1)
+            field.setToolTip("实测屏幕可视区域，不含边框；单位厘米。与像素分辨率不同。")
+        form.addRow("屏幕可视尺寸", dimensions)
+        self.eye_distance_cm.setToolTip("眼睛到屏幕平面的距离，单位厘米；保持与校准时一致。")
+        form.addRow("眼屏距离", self.eye_distance_cm)
+        self.screen.currentIndexChanged.connect(self.clear_physical_geometry)
         self.annotator = QLineEdit()
         self.annotator.setPlaceholderText("匿名编号，如 A01")
         form.addRow("标注者", self.annotator)
+        self.point_count = QComboBox()
+        self.point_count.addItem("13 点（推荐）", 13)
+        self.point_count.addItem("9 点", 9)
+        form.addRow("校准点数", self.point_count)
+        self.confirmation = QComboBox()
+        self.confirmation.addItem("空格 / 点击确认", True)
+        self.confirmation.addItem("自动采样", False)
+        self.confirmation.setToolTip("稳定注视后确认；每点采足有效样本再前进，样本不足可重采。")
+        form.addRow("校准交互", self.confirmation)
         self.threshold = QDoubleSpinBox()
         self.threshold.setRange(0.5, 10)
         self.threshold.setValue(3)
@@ -96,13 +130,14 @@ class GazeSetupDialog(QDialog):
         layout.addWidget(self.metrics)
         buttons = QGridLayout()
         self.connect_button = QPushButton("连接摄像头")
-        self.calibrate = QPushButton("九点校准")
+        self.calibrate = QPushButton("开始校准")
         self.validate = QPushButton("独立五点验证")
         self.record = QPushButton("开始记录")
         self.pause = QPushButton("暂停记录")
         self.stop = QPushButton("结束记录")
         self.disconnect = QPushButton("断开摄像头")
         self.replay = QPushButton("回放记录")
+        self.report = QPushButton("查看验证点位")
         for index, button in enumerate(
             (
                 self.connect_button,
@@ -113,6 +148,7 @@ class GazeSetupDialog(QDialog):
                 self.stop,
                 self.disconnect,
                 self.replay,
+                self.report,
             )
         ):
             buttons.addWidget(button, index // 2, index % 2)
@@ -126,11 +162,27 @@ class GazeSetupDialog(QDialog):
         self.stop.clicked.connect(controller.stop_recording)
         self.disconnect.clicked.connect(controller.disconnect_camera)
         self.replay.clicked.connect(controller.replay)
+        self.report.clicked.connect(controller.show_validation_report)
 
     def choose_python(self):
         path, _ = QFileDialog.getOpenFileName(self, "选择安装了 GazeFollower 的 Python")
         if path:
             self.python.setText(path)
+
+    def clear_physical_geometry(self):
+        for field in (self.screen_width_cm, self.screen_height_cm, self.eye_distance_cm):
+            field.setValue(0)
+
+    def physical_geometry(self):
+        values = [
+            field.value()
+            for field in (self.screen_width_cm, self.screen_height_cm, self.eye_distance_cm)
+        ]
+        if not any(values):
+            return None
+        if not all(value > 0 for value in values):
+            raise ValueError("请完整填写屏幕宽、高和眼屏距离（cm），或全部留空。")
+        return dict(width_cm=values[0], height_cm=values[1], distance_cm=values[2])
 
     def done(self, result):
         self.controller.disconnect_camera()
@@ -139,12 +191,19 @@ class GazeSetupDialog(QDialog):
 
 class TargetDialog(QDialog):
     pointPresented = Signal(dict)
+    pointClosed = Signal(dict)
     completed = Signal()
 
-    def __init__(self, screen, mode, parent=None):
+    def __init__(self, screen, mode, parent=None, *, manual=True, point_count=13):
         super().__init__(parent, Qt.Window)
         self.mode = mode
-        self.points = CALIBRATION_POINTS if mode == "calibration" else VALIDATION_POINTS
+        self.points = (
+            CALIBRATION_POINTS[:point_count] if mode == "calibration" else VALIDATION_POINTS
+        )
+        self.screen_geometry = screen.geometry()
+        self.manual = manual and mode == "calibration"
+        self.order = list(range(len(self.points)))
+        random.SystemRandom().shuffle(self.order)
         self.index = 0
         self.presented = False
         self.finished_normally = False
@@ -154,40 +213,126 @@ class TargetDialog(QDialog):
         self.winId()
         self.windowHandle().setScreen(screen)
         self.timer = QTimer(self)
-        self.timer.setSingleShot(True)
-        self.timer.timeout.connect(self.next_point)
+        self.timer.setInterval(50)
+        self.timer.timeout.connect(self.tick)
+        self.stage = "settling"
+        self.painted_ns = 0
+        self.current_target = None
+        self.accepted = 0
+
+    def center(self):
+        x, y = self.points[self.order[self.index]]
+        return QPointF(x * self.width(), y * self.height())
+
+    def sample_progress(self, target_id, accepted):
+        if self.current_target and self.current_target["target_id"] == target_id:
+            self.accepted = accepted
+            self.update()
+
+    def begin_sampling(self):
+        if self.stage != "ready":
+            return
+        self.stage = "sampling"
+        now = time.perf_counter_ns()
+        # Coordinates describe the painted point in the monitor's Qt logical
+        # geometry, not an assumed fullscreen widget size or physical DPR.
+        position = self.mapToGlobal(self.center().toPoint())
+        screen = self.screen_geometry
+        self.current_target = dict(
+            index=self.order[self.index],
+            target_id=uuid.uuid4().hex,
+            xy=[
+                (position.x() - screen.x()) / screen.width(),
+                (position.y() - screen.y()) / screen.height(),
+            ],
+            from_ns=now + 200_000_000,
+            until_ns=now + 6_200_000_000,
+        )
+        self.accepted = 0
+        self.pointPresented.emit(dict(self.current_target))
+        self.update()
+
+    def close_point(self):
+        if self.current_target:
+            self.pointClosed.emit(
+                dict(target_id=self.current_target["target_id"], until_ns=time.perf_counter_ns())
+            )
+            self.current_target = None
+
+    def tick(self):
+        if not self.presented:
+            return
+        now = time.perf_counter_ns()
+        if self.stage == "settling" and now - self.painted_ns >= 1_000_000_000:
+            self.stage = "ready"
+            if not self.manual:
+                self.begin_sampling()
+        elif self.stage == "sampling":
+            elapsed = now - self.current_target["from_ns"]
+            if elapsed >= 1_500_000_000 and self.accepted >= 24:
+                self.close_point()
+                self.next_point()
+            elif now >= self.current_target["until_ns"]:
+                self.close_point()
+                self.stage = "retry"
+        self.update()
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Space, Qt.Key_Return, Qt.Key_Enter):
+            if self.stage == "retry":
+                self.stage, self.presented = "settling", False
+                self.update()
+            else:
+                self.begin_sampling()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def mousePressEvent(self, event):
+        if (
+            event.button() == Qt.LeftButton
+            and math.hypot(
+                event.position().x() - self.center().x(), event.position().y() - self.center().y()
+            )
+            <= 50
+        ):
+            if self.stage == "retry":
+                self.stage, self.presented = "settling", False
+                self.update()
+            else:
+                self.begin_sampling()
+            event.accept()
+            return
+        super().mousePressEvent(event)
 
     def paintEvent(self, _event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         painter.fillRect(self.rect(), QColor("#f4f6f8"))
         painter.setPen(QColor("#25334a"))
+        hint = {
+            "settling": "先稳定注视圆点",
+            "ready": "保持注视 · 空格或点击圆点开始",
+            "sampling": f"有效样本 {self.accepted}/24 · 保持头部不动",
+            "retry": f"有效样本不足（{self.accepted}/24）· 空格或点击重采",
+        }[self.stage]
         painter.drawText(
             self.rect().adjusted(20, 15, -20, -15),
             Qt.AlignTop | Qt.AlignHCenter,
             f"{'校准' if self.mode == 'calibration' else '验证'} "
             f"{self.index + 1}/{len(self.points)}"
-            " · 注视圆点 · Esc 取消",
+            f" · {hint} · Esc 取消",
         )
-        x, y = self.points[self.index]
         painter.setPen(QPen(QColor("#1d4ed8"), 3))
         painter.setBrush(QColor("#ffffff"))
-        painter.drawEllipse(QPointF(x * self.width(), y * self.height()), 13, 13)
+        painter.drawEllipse(self.center(), 16, 16)
         painter.setBrush(QColor("#111827"))
-        painter.drawEllipse(QPointF(x * self.width(), y * self.height()), 3, 3)
+        painter.drawEllipse(self.center(), 3, 3)
         painter.end()
         if not self.presented:
             self.presented = True
-            now = time.perf_counter_ns()
-            self.pointPresented.emit(
-                {
-                    "index": self.index,
-                    "xy": [x, y],
-                    "from_ns": now + 800_000_000,
-                    "until_ns": now + 2_300_000_000,
-                }
-            )
-            self.timer.start(2300)
+            self.painted_ns = time.perf_counter_ns()
+            self.timer.start()
 
     def next_point(self):
         if self.index + 1 == len(self.points):
@@ -196,12 +341,104 @@ class TargetDialog(QDialog):
             self.accept()
             return
         self.index += 1
-        self.presented = False
+        self.presented, self.stage, self.accepted = False, "settling", 0
         self.update()
 
     def done(self, result):
         self.timer.stop()
+        self.close_point()
         super().done(result)
+
+
+class ValidationMap(QWidget):
+    def __init__(self, result, screen_size):
+        super().__init__()
+        self.result, self.screen_size = result, screen_size
+        self.setMinimumSize(500, 270)
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        bounds = QRectF(self.rect()).adjusted(30, 20, -30, -20)
+        ratio = min(bounds.width() / self.screen_size[0], bounds.height() / self.screen_size[1])
+        rect = QRectF(0, 0, self.screen_size[0] * ratio, self.screen_size[1] * ratio)
+        rect.moveCenter(bounds.center())
+        painter.fillRect(rect, QColor("#f1f5f9"))
+        painter.setPen(QPen(QColor("#94a3b8"), 1))
+        painter.drawRect(rect)
+        for point in self.result["points"]:
+
+            def position(value):
+                return QPointF(
+                    rect.x() + value[0] * rect.width(), rect.y() + value[1] * rect.height()
+                )
+
+            target = position(point["target"])
+            if point["predicted"] is not None:
+                predicted = position(point["predicted"])
+                painter.setPen(QPen(QColor("#ea580c"), 2))
+                painter.drawLine(target, predicted)
+                painter.setBrush(QColor("#ea580c"))
+                painter.drawEllipse(predicted, 5, 5)
+            painter.setPen(QPen(QColor("#1d4ed8"), 2))
+            painter.drawLine(target + QPointF(-6, 0), target + QPointF(6, 0))
+            painter.drawLine(target + QPointF(0, -6), target + QPointF(0, 6))
+            painter.drawText(target + QPointF(9, -7), str(point["index"] + 1))
+        painter.end()
+
+
+class ValidationReportDialog(QDialog):
+    def __init__(self, result, screen_size, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("独立验证 · 点位与偏差")
+        physical = result.get("physical_geometry")
+        self.resize(900 if physical else 700, 580)
+        layout = QVBoxLayout(self)
+        if physical:
+            layout.addWidget(
+                QLabel(
+                    f"可视区域 {physical['width_cm']:g} × {physical['height_cm']:g} cm · "
+                    f"眼屏距离 {physical['distance_cm']:g} cm · 视角为近似换算"
+                )
+            )
+        layout.addWidget(QLabel("蓝色十字：目标 · 橙色圆点：预测中位位置 · 连线：偏移"))
+        layout.addWidget(ValidationMap(result, screen_size), 1)
+        headers = ["点位", "有效 / 总样本", "中位 %", "P95 %"]
+        if physical:
+            headers += ["中位 °", "P95 °", "中位 mm"]
+        headers.append("结果")
+        table = QTableWidget(len(result["points"]), len(headers))
+        table.setHorizontalHeaderLabels(headers)
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        table.verticalHeader().hide()
+        table.setEditTriggers(QTableWidget.NoEditTriggers)
+        for row, point in enumerate(result["points"]):
+            values = [
+                str(point["index"] + 1),
+                f"{point['valid_count']} / {point['total_count']}",
+                *[
+                    (f"{point[key]:.2f}%" if point[key] is not None else "—")
+                    for key in ("median_error_percent", "p95_error_percent")
+                ],
+            ]
+            if physical:
+                values += [
+                    (f"{point[key]:.2f}" if point.get(key) is not None else "—")
+                    for key in ("median_error_degrees", "p95_error_degrees", "median_error_mm")
+                ]
+            values.append("✓ 达标" if point["passed"] else "! 未达标")
+            for column, value in enumerate(values):
+                table.setItem(row, column, QTableWidgetItem(value))
+        table.setMaximumHeight(195)
+        layout.addWidget(table)
+        note = QLabel(
+            "误差按全部有效样本计算，占屏幕对角线；未选择最接近目标的窗口，也未用验证点训练模型。"
+        )
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        close = QDialogButtonBox(QDialogButtonBox.Close)
+        close.rejected.connect(self.reject)
+        layout.addWidget(close)
 
 
 class TraceSignals(QObject):

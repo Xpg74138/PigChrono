@@ -19,7 +19,7 @@ intervals on a two-lane timeline using frame sequences from fixed-camera videos.
 - One JSON document per clip, including nullable legacy annotations.
 - 0.25×–4× playback, zoom/pan, keyboard shortcuts, relation arrows and PNG/JSON/CSV/JSONL export.
 - PySide6 UI with native-platform Windows `.exe` and Ubuntu `.deb` build scripts.
-- Optional webcam gaze recording with nine-point calibration, held-out validation and replay.
+- Optional webcam gaze recording with interactive 13-point calibration, spatial validation and replay.
 
 ## Download and install
 
@@ -77,12 +77,14 @@ pigchrono --clip-dir workspace/demo/frames
 
 Full desktop builds include a private gaze runtime and public models; no separate
 Python setup or model download is needed. Open **Gaze** or press `Ctrl+Shift+G`,
-complete nine-point calibration and independent five-point validation,
+complete 13-point calibration (9 points optional) and independent five-point validation,
 then record while annotating. Gaze is linked to displayed frames, subjects, labels and
 annotation revisions, with a separate replay canvas. Explicit consent is required;
 face video is not saved. See the [gaze guide](docs/gaze.md) for setup, storage, quality
 limits and third-party licensing. The gaze component retains GazeFollower's
 CC BY-NC-SA 4.0 terms, including its NonCommercial condition.
+By default, fixate and press Space or click each target to collect samples.
+Targets advance only after enough usable samples; **View validation points** shows spatial errors.
 
 ## Input data
 
