@@ -1,6 +1,8 @@
+import ast
 import json
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -66,6 +68,41 @@ def test_windows_worker_preserves_protocol_without_console_window(monkeypatch, t
     assert "--collect-all" not in command  # Do not ship upstream test modules.
 
 
+def test_windows_worker_generated_spec_compiles(monkeypatch, tmp_path):
+    pytest.importorskip("PyInstaller", reason="Requires the desktop-build extra")
+    output = tmp_path / "Windows spec with spaces"
+    with monkeypatch.context() as platform:
+        platform.setattr(sys, "platform", "win32")
+        command = build_gaze.build_command(output, Path(sys.executable))
+    # Generate the real Windows spec without freezing or importing gaze models.
+    # PyInstaller 6.22.0 accepted these arguments but emitted invalid Python.
+    arguments = iter(command[3:])
+    spec_arguments = []
+    for argument in arguments:
+        if argument in {"--distpath", "--workpath"}:
+            next(arguments)
+        elif argument not in {"--clean", "--noconfirm"}:
+            spec_arguments.append(argument)
+    subprocess.run(
+        [sys.executable, "-B", "-m", "PyInstaller.utils.cliutils.makespec", *spec_arguments],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    spec = output / "PigChronoGaze.spec"
+    source = spec.read_text(encoding="utf-8")
+    compile(source, str(spec), "exec")
+    exe = next(
+        node
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "EXE"
+    )
+    options = {keyword.arg: keyword.value for keyword in exe.keywords}
+    assert ast.literal_eval(options["hide_console"]) == "hide-early"
+    assert ast.literal_eval(options["console"]) is True
+
+
 def test_backend_check_refuses_non_success_or_camera_access(monkeypatch, tmp_path):
     program = tmp_path / "PigChronoGaze"
     from types import SimpleNamespace
@@ -99,6 +136,9 @@ def test_installer_check_rejects_old_timing_protocol(tmp_path, monkeypatch, prot
 def test_gaze_requirements_pinned_and_packaging_preserves_component_license():
     root = Path(__file__).resolve().parents[1]
     requirements = (root / "packaging/gaze-requirements.txt").read_text()
+    project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    assert "pyinstaller==6.22.3" in requirements.splitlines()
+    assert project["project"]["optional-dependencies"]["desktop-build"] == ["pyinstaller==6.22.3"]
     assert "68b89c87aa4bd789158127718184cf3a6a425d33" in requirements
     assert "MNN==3.6.2" in requirements and "mediapipe==1.3.0" in requirements
     notice = (root / "packaging/INSTALLER-NOTICES.txt").read_text()
