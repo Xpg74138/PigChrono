@@ -178,7 +178,7 @@ class TargetDialog(QDialog):
         painter.end()
         if not self.presented:
             self.presented = True
-            now = time.monotonic_ns()
+            now = time.perf_counter_ns()
             self.pointPresented.emit(
                 {
                     "index": self.index,
@@ -337,12 +337,12 @@ class TraceReplayDialog(QDialog):
             return
         if self.slider.value() == len(self.points) - 1:
             self.slider.setValue(0)
-        self.anchor = (time.monotonic_ns(), self.times[self.slider.value()])
+        self.anchor = (time.perf_counter_ns(), self.times[self.slider.value()])
         self.timer.start()
         self.play.setText("暂停")
 
     def tick(self):
-        timestamp = self.anchor[1] + time.monotonic_ns() - self.anchor[0]
+        timestamp = self.anchor[1] + time.perf_counter_ns() - self.anchor[0]
         index = min(len(self.points) - 1, max(0, bisect_right(self.times, timestamp) - 1))
         self.slider.setValue(index)
         if index == len(self.points) - 1:

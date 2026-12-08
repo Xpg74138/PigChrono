@@ -82,6 +82,20 @@ def test_backend_check_refuses_non_success_or_camera_access(monkeypatch, tmp_pat
             build_gaze.smoke_runtime(program)
 
 
+@pytest.mark.parametrize("protocol,clock", [(1, "perf_counter_ns"), (2, "monotonic_ns")])
+def test_installer_check_rejects_old_timing_protocol(tmp_path, monkeypatch, protocol, clock):
+    from types import SimpleNamespace
+
+    payload = {"ok": True, "camera_opened": False, "protocol": protocol, "clock": clock}
+    monkeypatch.setattr(
+        build_gaze.subprocess,
+        "run",
+        lambda *a, **k: SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr=""),
+    )
+    with pytest.raises(RuntimeError, match="无效"):
+        build_gaze.smoke_runtime(tmp_path / "PigChronoGaze")
+
+
 def test_gaze_requirements_pinned_and_packaging_preserves_component_license():
     root = Path(__file__).resolve().parents[1]
     requirements = (root / "packaging/gaze-requirements.txt").read_text()

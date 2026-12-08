@@ -215,6 +215,8 @@ class GazeController(QObject):
             not result.get("ok")
             or not result.get("frozen")
             or result.get("camera_opened") is not False
+            or result.get("protocol") != 2
+            or result.get("clock") != "perf_counter_ns"
         ):
             raise RuntimeError("内置眼动后端检查结果无效。")
         return result
@@ -257,8 +259,8 @@ class GazeController(QObject):
     def message(self, message):
         kind = message["type"]
         if kind == "ready":
-            if message.get("protocol") != 1:
-                raise ValueError("眼动协议版本不一致。")
+            if message.get("protocol") != 2 or message.get("clock") != "perf_counter_ns":
+                raise ValueError("眼动协议或计时时钟不一致，请重新构建或安装完整眼动组件。")
             self.backend = message
             self.ready = True
             self.timeout.stop()
@@ -367,7 +369,7 @@ class GazeController(QObject):
             raise ValueError("眼动样本重复或乱序。")
         if self.session and self.last_sequence is not None and sequence != self.last_sequence + 1:
             self.log_event("sample_gap", previous=self.last_sequence, current=sequence)
-        self.last_sequence, self.last_sample_ns = sequence, time.monotonic_ns()
+        self.last_sequence, self.last_sample_ns = sequence, time.perf_counter_ns()
         self.last_tracking_valid = bool(sample.get("valid"))
         if self.phase == "validation":
             target = next(
@@ -462,7 +464,7 @@ class GazeController(QObject):
             try:
                 self.session.append(
                     "events",
-                    dict(type=kind, t_ns=time.monotonic_ns(), context=self.context(), **fields),
+                    dict(type=kind, t_ns=time.perf_counter_ns(), context=self.context(), **fields),
                 )
             except (OSError, ValueError) as exc:
                 self.fail(str(exc))
@@ -497,10 +499,10 @@ class GazeController(QObject):
         if not self.dialog.annotator.text().strip():
             self.set_state("请填写匿名标注者编号。")
             return
-        if not self.last_sample_ns or time.monotonic_ns() - self.last_sample_ns > 3_000_000_000:
+        if not self.last_sample_ns or time.perf_counter_ns() - self.last_sample_ns > 3_000_000_000:
             self.set_state("摄像头没有实时样本，请重新连接。")
             return
-        now = time.monotonic_ns()
+        now = time.perf_counter_ns()
         metadata = dict(
             app_version=__version__,
             frames_directory=w.frame_dir.name,
@@ -540,16 +542,16 @@ class GazeController(QObject):
             return
         self.paused = not self.paused
         if self.paused:
-            self.record_windows[-1][1] = time.monotonic_ns()
+            self.record_windows[-1][1] = time.perf_counter_ns()
         else:
-            self.record_windows.append([time.monotonic_ns(), None])
+            self.record_windows.append([time.perf_counter_ns(), None])
         self.log_event("record_pause" if self.paused else "record_resume")
         self.set_state("已暂停记录" if self.paused else "记录中")
 
     def stop_recording(self, *, reason="stopped"):
         if not self.session or self.closing_ns:
             return
-        self.closing_ns = time.monotonic_ns()
+        self.closing_ns = time.perf_counter_ns()
         if self.record_windows[-1][1] is None:
             self.record_windows[-1][1] = self.closing_ns
         self.log_event("record_stop", reason=reason)
@@ -566,7 +568,7 @@ class GazeController(QObject):
         if session is None:
             return
         if self.record_windows[-1][1] is None:
-            self.record_windows[-1][1] = time.monotonic_ns()
+            self.record_windows[-1][1] = time.perf_counter_ns()
         session.metadata.update(record_windows=self.record_windows, tail_complete=tail_complete)
         try:
             session.finish(reason)
@@ -597,7 +599,7 @@ class GazeController(QObject):
             if not self.closing_ns:
                 missing = (
                     self.last_sample_ns is None
-                    or time.monotonic_ns() - self.last_sample_ns > 3_000_000_000
+                    or time.perf_counter_ns() - self.last_sample_ns > 3_000_000_000
                 )
                 self.set_state(
                     "追踪中断 · 无新样本"

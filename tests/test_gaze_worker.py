@@ -8,7 +8,31 @@ from types import SimpleNamespace
 
 import pytest
 
-from annot_pipeline.gaze_worker import Backend, finite_pair
+from annot_pipeline.gaze_worker import Backend, clock_fields, finite_pair
+
+
+@pytest.fixture(autouse=True)
+def backend_must_not_use_legacy_windows_clock(monkeypatch):
+    monkeypatch.setattr(time, "monotonic_ns", lambda: 1_000_000_000)
+
+
+def test_backend_reports_high_resolution_alignment_clock():
+    fields = clock_fields()
+    assert fields["clock"] == "perf_counter_ns"
+    assert fields["clock_implementation"]
+    assert fields["clock_resolution_ns"] > 0
+
+
+def test_alignment_counter_is_in_the_same_domain_across_processes():
+    before = time.perf_counter_ns()
+    child = subprocess.run(
+        [sys.executable, "-B", "-c", "import time; print(time.perf_counter_ns())"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    after = time.perf_counter_ns()
+    assert before <= int(child.stdout) <= after
 
 
 @pytest.mark.parametrize("value", [None, [], [float("inf"), 0], [float("nan"), 0]])
@@ -60,7 +84,7 @@ def fake_backend(calibrated=False):
 
 def test_backend_uses_capture_time_and_never_falls_back_to_uncalibrated_gaze():
     backend, records = fake_backend(calibrated=True)
-    now = time.monotonic_ns()
+    now = time.perf_counter_ns()
     backend.targets = [
         dict(from_ns=now - 1000000000, until_ns=now + 1000000000, xy=[0.1, 0.1], index=0)
     ]
@@ -73,7 +97,7 @@ def test_backend_uses_capture_time_and_never_falls_back_to_uncalibrated_gaze():
 
 def test_calibration_does_not_collect_during_settling():
     backend, _ = fake_backend()
-    now = time.monotonic_ns()
+    now = time.perf_counter_ns()
     backend.targets = [
         dict(from_ns=now + 1000000000, until_ns=now + 2000000000, xy=[0.1, 0.1], index=0)
     ]

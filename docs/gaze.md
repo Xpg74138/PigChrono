@@ -58,6 +58,9 @@ Windows PowerShell：
 - 独立验证有效率至少为 70%。默认中位误差不超过屏幕对角线的 3%，P95 不超过 6%；门限可配置。
 - 校准拟合误差不是独立验证误差。门限用于数据质量筛选，不代表对实际精度的保证。
 - 采样使用摄像头读取后的软件单调时间戳，另外保留 UTC、推理完成和主进程接收时间。
+- 主程序、校准目标和眼动后端统一使用系统级高精度 `perf_counter_ns()`；Windows
+  Python 3.11/3.12 不使用精度较低的 `monotonic_ns()` 做跨进程对齐。
+  `session.json` 保存时钟来源、实现和分辨率；新旧计时协议不可混用，更新源码后须重新构建后端。
 - 图像绘制完成记录是呈现时间的近似，不是显示器扫描输出或硬件曝光时间。
 - 样本按采集时间匹配显示记录，不按推理返回时的当前帧匹配。
 - 屏幕坐标为显示器内归一化坐标，投影时转成 Qt 逻辑坐标，再还原到原图像素。
@@ -140,6 +143,10 @@ Samples are aligned to the canvas view at software capture time, including zoom,
 playback speed, pauses, repeated viewing and annotation context. Invalid/outside/occluded
 gaze is retained with explicit flags, never clamped into an image or replaced by `(0, 0)`.
 Rendering timestamps approximate presentation; they are not hardware exposure/scanout timestamps.
+All alignment timestamps use the system-wide high-resolution `perf_counter_ns()` clock,
+including the GUI, calibration targets and private backend. Clock implementation and
+resolution are recorded. Protocol 2 rejects older/coarse-clock workers; rebuild the backend
+after updating source. Existing recordings remain readable using their own relative timing.
 
 Sessions are stored beside frames under `<clip>__gaze/<session-id>/` as `session.json`,
 `samples.jsonl` and `events.jsonl`. Annotation revisions and IDs link gaze to labels without

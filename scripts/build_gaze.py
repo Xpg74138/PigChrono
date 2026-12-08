@@ -180,7 +180,13 @@ def smoke_runtime(program: Path):
     if process.returncode:
         raise RuntimeError(f"内置眼动后端检查失败：{process.stdout}\n{process.stderr[-4000:]}")
     lines = [json.loads(line) for line in process.stdout.splitlines() if line.strip()]
-    if len(lines) != 1 or not lines[0].get("ok") or lines[0].get("camera_opened") is not False:
+    if (
+        len(lines) != 1
+        or not lines[0].get("ok")
+        or lines[0].get("camera_opened") is not False
+        or lines[0].get("protocol") != 2
+        or lines[0].get("clock") != "perf_counter_ns"
+    ):
         raise RuntimeError(f"内置眼动后端返回无效检查结果：{lines}")
     print(json.dumps(lines[0], ensure_ascii=False))
 

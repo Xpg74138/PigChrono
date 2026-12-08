@@ -17,6 +17,9 @@ def never_use_a_local_bundled_camera_during_tests(monkeypatch):
     from annot_pipeline import gaze_integration
 
     monkeypatch.setattr(gaze_integration, "bundled_backend", lambda: None)
+    # Windows Python 3.11/3.12 can return one GetTickCount64 tick for several
+    # adjacent GUI actions. Keep that legacy clock coarse even on Linux tests.
+    monkeypatch.setattr(time, "monotonic_ns", lambda: 1_000_000_000)
 
 
 def prepare(window):
@@ -30,7 +33,7 @@ def prepare(window):
     gaze.screen_signature = gaze.monitor_signature()
     gaze.ready = gaze.calibrated = True
     gaze.validation = {"passed": True}
-    gaze.last_sample_ns = time.monotonic_ns()
+    gaze.last_sample_ns = time.perf_counter_ns()
     gaze.update_controls()
     return gaze
 
@@ -67,7 +70,7 @@ def test_recording_aligns_delayed_samples_and_does_not_modify_seg(window, app):
     app.processEvents()
     gaze.presented(window.canvas.image_geometry())
     first_view = gaze.history.views[-1]
-    timestamp = time.monotonic_ns()
+    timestamp = time.perf_counter_ns()
     origin = window.canvas.mapToGlobal(QPoint())
     g = window.canvas.image_geometry()
     x, y = origin.x() + g.x + g.width / 2, origin.y() + g.y + g.height / 2
@@ -84,7 +87,7 @@ def test_recording_aligns_delayed_samples_and_does_not_modify_seg(window, app):
         dict(
             type="sample",
             sequence=2,
-            capture_ns=time.monotonic_ns(),
+            capture_ns=time.perf_counter_ns(),
             valid=False,
             screen_norm_xy=None,
         )
@@ -126,12 +129,16 @@ def test_pause_excludes_gap_samples_but_keeps_late_pre_pause_samples(window):
     gaze = prepare(window)
     gaze.start_recording()
     gaze.presented(window.canvas.image_geometry())
-    timestamp = time.monotonic_ns()
+    timestamp = time.perf_counter_ns()
     gaze.toggle_pause()
     gaze.sample(dict(sequence=1, capture_ns=timestamp, valid=False, screen_norm_xy=None))
-    gaze.sample(dict(sequence=2, capture_ns=time.monotonic_ns(), valid=False, screen_norm_xy=None))
+    gaze.sample(
+        dict(sequence=2, capture_ns=time.perf_counter_ns(), valid=False, screen_norm_xy=None)
+    )
     gaze.toggle_pause()
-    gaze.sample(dict(sequence=3, capture_ns=time.monotonic_ns(), valid=False, screen_norm_xy=None))
+    gaze.sample(
+        dict(sequence=3, capture_ns=time.perf_counter_ns(), valid=False, screen_norm_xy=None)
+    )
     session = gaze.session
     gaze.finish_session("test", tail_complete=True)
     assert session.samples == 2
@@ -226,11 +233,19 @@ def test_process_protocol_error_does_not_break_manual_annotation(window):
     assert len(window.events) == 1
 
 
+@pytest.mark.parametrize("protocol,clock", [(1, "monotonic_ns"), (2, "monotonic_ns"), (2, None)])
+def test_main_rejects_old_or_mismatched_clock_domain(window, protocol, clock):
+    with pytest.raises(ValueError, match="计时时钟"):
+        window.gaze.message({"type": "ready", "protocol": protocol, "clock": clock})
+    assert not window.gaze.ready and window.gaze.session is None
+
+
 def test_external_process_handshake_and_shutdown_without_camera(window, app, tmp_path):
     worker = tmp_path / "fake_worker.py"
     worker.write_text(
         "import json,sys\n"
-        "print(json.dumps({'type':'ready','protocol':1,'backend':'test'}), flush=True)\n"
+        "print(json.dumps({'type':'ready','protocol':2,'clock':'perf_counter_ns',"
+        "'backend':'test'}), flush=True)\n"
         "for line in sys.stdin:\n"
         "    command=json.loads(line)['command']\n"
         "    if command == 'stop': break\n"
@@ -309,7 +324,13 @@ def test_installed_app_does_not_fall_back_to_external_python(window, monkeypatch
 def test_installation_probe_uses_same_private_process_environment(window, monkeypatch, tmp_path):
     from annot_pipeline import gaze_integration
 
-    result = {"ok": True, "frozen": True, "camera_opened": False}
+    result = {
+        "ok": True,
+        "frozen": True,
+        "camera_opened": False,
+        "protocol": 2,
+        "clock": "perf_counter_ns",
+    }
     calls = []
 
     class Probe(QProcess):

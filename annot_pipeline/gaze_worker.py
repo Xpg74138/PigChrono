@@ -20,7 +20,19 @@ import time
 import traceback
 from pathlib import Path
 
-PROTOCOL = 1
+PROTOCOL = 2
+
+
+def clock_fields():
+    # Python 3.11/3.12 on Windows use coarse GetTickCount64 for monotonic_ns.
+    # perf_counter_ns uses system-wide QPC (Python >=3.10), shared by both
+    # processes. UTC remains a separate diagnostic clock, never an alignment key.
+    clock = time.get_clock_info("perf_counter")
+    return dict(
+        clock="perf_counter_ns",
+        clock_implementation=clock.implementation,
+        clock_resolution_ns=clock.resolution * 1_000_000_000,
+    )
 
 
 def load_models():
@@ -76,6 +88,7 @@ def self_test():
             "ok": True,
             "camera_opened": False,
             "protocol": PROTOCOL,
+            **clock_fields(),
             "backend": "GazeFollower",
             "version": importlib.metadata.version("gazefollower"),
             "model_sha256": model_hash,
@@ -134,6 +147,7 @@ class Backend:
             {
                 "type": "ready",
                 "protocol": PROTOCOL,
+                **clock_fields(),
                 "backend": "GazeFollower",
                 "version": importlib.metadata.version("gazefollower"),
                 "model_sha256": model_hash,
@@ -189,7 +203,7 @@ class Backend:
         try:
             while not self.stopped.is_set():
                 grabbed, bgr = self.camera.read()
-                captured, captured_utc = time.monotonic_ns(), time.time_ns()
+                captured, captured_utc = time.perf_counter_ns(), time.time_ns()
                 if not grabbed or bgr is None:
                     failures += 1
                     if failures >= 10:
@@ -227,7 +241,7 @@ class Backend:
                         "sequence": self.sequence,
                         "capture_ns": captured,
                         "capture_utc_ns": captured_utc,
-                        "processed_ns": time.monotonic_ns(),
+                        "processed_ns": time.perf_counter_ns(),
                         "raw_model_xy": raw,
                         "screen_norm_xy": calibrated,
                         "valid": bool(gaze.status and calibrated is not None),

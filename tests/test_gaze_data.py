@@ -115,6 +115,9 @@ def test_session_flushes_jsonl_and_preserves_source_files(tmp_path):
     session.finish()
     metadata, points, truncated = load_trace(session.path / "session.json")
     assert metadata["state"] == "complete" and metadata["samples"] == 100
+    assert metadata["timestamp_source"] == "software_capture_perf_counter_ns"
+    assert metadata["timestamp_clock"]["api"] == "perf_counter_ns"
+    assert metadata["timestamp_clock"]["resolution_ns"] > 0
     assert len(points) == 100 and not truncated
     assert original.read_text() == '{"shapes": []}'
     assert not (tmp_path / "clip__annotations.json").exists()

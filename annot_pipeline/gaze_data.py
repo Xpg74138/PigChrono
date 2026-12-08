@@ -86,7 +86,7 @@ class DisplayHistory:
             return None
         self.signature = signature
         self.sequence += 1
-        record = dict(view, view_id=self.sequence, t_ns=timestamp or time.monotonic_ns())
+        record = dict(view, view_id=self.sequence, t_ns=timestamp or time.perf_counter_ns())
         self.views.append(record)
         return record
 
@@ -96,7 +96,7 @@ class DisplayHistory:
 
 def project_sample(sample, view, screen_rect):
     """Use the view at capture time, never the frame current at result delivery."""
-    result = dict(sample, received_ns=time.monotonic_ns(), image_xy=None, region="invalid")
+    result = dict(sample, received_ns=time.perf_counter_ns(), image_xy=None, region="invalid")
     if view:
         result.update(view_id=view["view_id"], frame=view.get("frame"), context=view.get("context"))
     point = xy(sample.get("screen_norm_xy"))
@@ -142,7 +142,12 @@ class GazeSession:
             created_utc=datetime.now(UTC).isoformat(),
             state="recording",
             face_video_saved=False,
-            timestamp_source="software_capture_monotonic_ns",
+            timestamp_source="software_capture_perf_counter_ns",
+            timestamp_clock={
+                "api": "perf_counter_ns",
+                "implementation": time.get_clock_info("perf_counter").implementation,
+                "resolution_ns": time.get_clock_info("perf_counter").resolution * 1_000_000_000,
+            },
         )
         self.error = None
         self.closed = False
