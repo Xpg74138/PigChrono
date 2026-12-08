@@ -24,8 +24,8 @@ PigChrono 是基于实例分割（SEG）的猪只姿态与行为时序标注工�
 
 从 [GitHub Releases](https://github.com/Xpg74138/PigChrono/releases) 下载安装包：
 
-- Windows 10/11 x64：运行 `PigChrono-0.0.2-Windows-x64-Setup.exe`。
-- Ubuntu 22.04/24.04 amd64：运行 `sudo apt install ./pigchrono_0.0.2_amd64.deb`。
+- Windows 10/11 x64：运行 `PigChrono-0.0.3-Windows-x64-Setup.exe`。
+- Ubuntu 22.04/24.04 amd64：运行 `sudo apt install ./pigchrono_0.0.3_amd64.deb`。
 
 安装后从应用菜单打开 PigChrono。安装包不要求另装 Python；Windows 版本暂未进行代码签名。
 校验值与版本说明一并放在 Releases 中。
@@ -286,15 +286,16 @@ python scripts/build_desktop.py
 ```
 
 默认产物在 `build/desktop/`：Windows 的 `dist/PigChrono/` 是完整运行目录，
-安装程序再用 Inno Setup 编译 `packaging/windows.iss`；Ubuntu 产物为 `pigchrono_0.0.2_amd64.deb`。
+安装程序再用 Inno Setup 编译 `packaging/windows.iss`；Ubuntu 产物为 `pigchrono_0.0.3_amd64.deb`。
 构建脚本自动创建隔离的眼动构建环境，安装 [固定依赖](packaging/gaze-requirements.txt)，
 将独立可执行后端放入 `dist/PigChrono/gaze-runtime/`，不携带构建用虚拟环境。
 首次构建需要联网；安装后的采集与回放不联网。构建及安装检查会运行不打开摄像头的模型推理自检。
 
 [发布工作流](.github/workflows/release.yml) 支持 `v*` 标签、`release/v*` 分支和手动触发，
 完成双平台测试与安装检查后发布安装包及 `SHA256SUMS.txt`。
-提交版本更新后，推送对应标签（如 `v0.0.2`），
-或在 Actions → Release installers → Run workflow 中输入 `0.0.2`。
+提交版本更新后，推送对应标签（如 `v0.0.3`），
+或在 Actions → Release installers → Run workflow 中输入 `0.0.3`。
+每次发布使用新的版本号；已发布版本的安装包不会被覆盖。
 仅推送 `main` 不会创建正式 Release。
 
 Windows 测试构建使用 [Windows preview installer](.github/workflows/windows-preview.yml)。
