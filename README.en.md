@@ -25,8 +25,8 @@ intervals on a two-lane timeline using frame sequences from fixed-camera videos.
 
 Download native installers from [GitHub Releases](https://github.com/Xpg74138/PigChrono/releases):
 
-- Windows 10/11 x64: run `PigChrono-0.0.1-Windows-x64-Setup.exe`.
-- Ubuntu 22.04/24.04 amd64: run `sudo apt install ./pigchrono_0.0.1_amd64.deb`.
+- Windows 10/11 x64: run `PigChrono-0.0.2-Windows-x64-Setup.exe`.
+- Ubuntu 22.04/24.04 amd64: run `sudo apt install ./pigchrono_0.0.2_amd64.deb`.
 
 Launch PigChrono from the application menu. Python is bundled. Windows installers
 are not code-signed. Release notes and SHA-256 checksums accompany the downloads.
@@ -266,7 +266,7 @@ python scripts/build_desktop.py         # Windows
 
 Output: `build/desktop/`. Windows produces a complete `dist/PigChrono/` runtime
 directory; compile `packaging/windows.iss` with Inno Setup to create the installer.
-Ubuntu output is `pigchrono_0.0.1_amd64.deb`.
+Ubuntu output is `pigchrono_0.0.2_amd64.deb`.
 The builder creates an isolated gaze build environment using the
 [pinned requirements](packaging/gaze-requirements.txt), then ships only the frozen
 backend under `dist/PigChrono/gaze-runtime/`. Building requires network access;
@@ -276,6 +276,9 @@ inference on a public example image without opening a camera.
 The [release workflow](.github/workflows/release.yml) supports `v*` tags,
 `release/v*` branches and manual dispatch. Installers and `SHA256SUMS.txt` are
 published after tests and installation checks pass on both platforms.
+After committing a version update, push the matching tag (for example, `v0.0.2`),
+or enter `0.0.2` under Actions → Release installers → Run workflow.
+Pushing only to `main` does not create a formal Release.
 
 For Windows test builds, use [Windows preview installer](.github/workflows/windows-preview.yml).
 App/build/test changes pushed to `main` trigger a build; manual runs are also supported.

@@ -8,16 +8,19 @@ from textwrap import dedent
 
 import pytest
 
-from annot_pipeline import desktop_resources
+from annot_pipeline import __version__, desktop_resources
 
 
 def test_release_version_and_windows_metadata_are_consistent(tmp_path, capsys):
-    from annot_pipeline import __version__, app
+    from annot_pipeline import app
     from scripts import build_desktop
 
     root = Path(__file__).resolve().parents[1]
     project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     assert project["version"] == build_desktop.VERSION == __version__
+    installer = (root / "packaging/windows.iss").read_text(encoding="utf-8")
+    assert f'#define AppVersion "{__version__}"' in installer
+    assert (root / f"docs/releases/v{__version__}.md").is_file()
     assert project["name"] == "pigchrono" and "pigchrono" in project["scripts"]
     with pytest.raises(SystemExit) as result:
         app.main(["--version"])
@@ -42,6 +45,25 @@ def test_release_publish_configures_python_before_checksum_step():
     setup = publish.split("      - name: Verify assets and create checksums\n", 1)[0]
     assert "uses: actions/setup-python@v5" in setup
     assert "python-version: '3.11'" in setup
+
+
+@pytest.mark.parametrize(
+    "event,ref_name",
+    [("workflow_dispatch", "main"), ("push", "v{version}"), ("create", "release/v{version}")],
+)
+def test_release_plan_accepts_current_version(tmp_path, monkeypatch, event, ref_name):
+    root = Path(__file__).resolve().parents[1]
+    workflow = (root / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    step = workflow.split("      - name: Validate release version\n", 1)[1]
+    code = dedent(step.split("        run: |\n", 1)[1].split("\n  build:", 1)[0])
+    output = tmp_path / "github-output"
+    monkeypatch.chdir(root)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", event)
+    monkeypatch.setenv("GITHUB_REF_NAME", ref_name.format(version=__version__))
+    monkeypatch.setenv("REQUESTED_VERSION", __version__ if event == "workflow_dispatch" else "")
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    exec(compile(code, "release-version-plan", "exec"), {})
+    assert output.read_text() == f"version={__version__}\ntag=v{__version__}\n"
 
 
 def test_windows_preview_builds_installs_and_uploads_without_publishing():
@@ -69,14 +91,14 @@ def test_windows_preview_checksum_names_cannot_be_confused_with_old_release(tmp_
     assets = tmp_path / "release-assets"
     assets.mkdir()
     payload = b"synthetic Windows installer\x00" * 50000
-    original = assets / "PigChrono-0.0.1-Windows-x64-Setup.exe"
+    original = assets / f"PigChrono-{__version__}-Windows-x64-Setup.exe"
     original.write_bytes(payload)
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("RELEASE_VERSION", "0.0.1")
+    monkeypatch.setenv("RELEASE_VERSION", __version__)
     monkeypatch.setenv("GITHUB_SHA", "abc123456789")
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary.md"))
     exec(compile(code, "windows-preview-checksum", "exec"), {})
-    name = "PigChrono-0.0.1-gaze-abc1234-Windows-x64-Setup.exe"
+    name = f"PigChrono-{__version__}-gaze-abc1234-Windows-x64-Setup.exe"
     assert not original.exists() and (assets / name).read_bytes() == payload
     assert (
         assets / "SHA256SUMS.txt"
@@ -92,13 +114,13 @@ def test_release_checksum_step_validates_installers(tmp_path, monkeypatch, asset
     code = dedent(step.split("        run: |\n", 1)[1].split("\n      - name:", 1)[0])
     assets = tmp_path / "release-assets"
     assets.mkdir()
-    names = ["PigChrono-0.0.1-Windows-x64-Setup.exe", "pigchrono_0.0.1_amd64.deb"]
+    names = [f"PigChrono-{__version__}-Windows-x64-Setup.exe", f"pigchrono_{__version__}_amd64.deb"]
     payload = b"synthetic installer data\x00" * 50000
     (assets / names[0]).write_bytes(payload)
     if assets_state != "missing":
         (assets / names[1]).write_bytes(b"short" if assets_state == "too_small" else payload)
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("RELEASE_VERSION", "0.0.1")
+    monkeypatch.setenv("RELEASE_VERSION", __version__)
     if assets_state != "complete":
         with pytest.raises(AssertionError):
             exec(compile(code, "release-checksums", "exec"), {})
