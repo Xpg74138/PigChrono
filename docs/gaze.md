@@ -21,9 +21,12 @@ WebSDK 2.4.0，由安装包内置的 QtWebEngine 运行。普通标注与历史�
    自动/点击采样；平滑模式只需眼睛追随移动目标，禁用无关的点位顺序和点击方式。
    平滑追随速度可设 50～800 CSS px/s，默认250，直接调用官方 `setLissajousSpeed`；
    耗时由 SDK 按轨迹长度与速度决定，不固定为25秒。它与一欧元输出滤波是两个独立设置。
-6. 点击“独立验证（13点）”，按官方 Demo 节奏：每点稳定 0.5 秒、采样 1.5 秒、换点 0.15 秒，
-   13 点约 28 秒（不含调度和接收尾部样本的延迟）。不再无限等待样本数，样本不足会如实报告。
-7. 验证通过后开始记录，正常播放、暂停、选择猪只和编辑标注。可在眼动面板暂停、继续或结束。
+6. 点击“独立验证（13点）”：每点稳定 0.5 秒，至少采样 1.5 秒；不足 8 个有效样本时延长，
+   最多采样 4 秒，换点 0.15 秒。无新样本也会超时换点，不按误差好坏选择停止时机。
+   正常帧率下 13 点约 28 秒，低帧率时可能延长；实际时长与样本数保存在验证报告中。
+7. 验证通过后点击“开始记录”；未达标时点击“仍然记录（未达标）”，确认后可开始记录。
+   记录期间保留“验证未达标”提示，不改变原质检结果。正常播放、暂停、选择猪只和编辑标注，
+   可在眼动面板暂停、继续或结束。普通人工标注不依赖眼动验证。
 
 校准使用官方 `startCalibration`、`setCalibrationPenalty`、
 `setOneEuroFilter`，不在 Python 中重写回归或校准采样。SDK 在官方 CDN 中加载，
@@ -57,8 +60,12 @@ SDK 校准未滤波坐标与输出滤波坐标按其实际字段保存，不将�
 ## 验证
 
 验证随机点分布在屏幕 12%～88% 区域内，不参与 SDK 校准训练。
-保留全部有效样本的中位误差、P95、有效率及逐点统计；默认记录门限仍为有效率至少 70%、
+保留全部有效样本的中位误差、P95、有效率及逐点统计；默认质检门限仍为有效率至少 70%、
 每点至少 8 个有效样本、中位误差不超过屏幕对角线的 3%、P95 不超过 6%。
+这些门限决定报告是否达标，不再强制禁止记录。未达标时须逐次确认，`session.json` 保留
+`validation.passed=false`，并在 `validation_override` 中保存确认时间和失败原因，
+`events.jsonl` 另存 `validation_override_confirmed` 事件。确认框默认取消，不记忆放行。
+未完成 SDK 校准、未完成独立验证、未同意采集、无实时样本或显示器不匹配时仍禁止眼动记录。
 
 另报告与官方示例定义对应的 D3 最佳 25 样本窗口：以角度准确度与相邻样本角度 RMS
 的平方和开根号选择窗口。D3 的 ACC/RMS 与全部样本指标分列，不混用，也不借其窗口选择
@@ -130,9 +137,15 @@ fallback retained. The gaze estimator selects its backend independently; the pro
 shown in the panel reports the gaze estimator, not the FaceLandmarker delegate.
 
 Independent validation uses 13 random targets and separately reports all-valid-sample
-errors and D3 best-window metrics. Each validation point settles for 500 ms, samples
-for 1500 ms and transitions for 150 ms, without waiting indefinitely for a sample count.
-Best-window metrics do not loosen recording gates. The demo-style mean-ACC rating is
+errors and D3 best-window metrics. Each point settles for 500 ms, then samples for at
+least 1500 ms, extending up to 4000 ms if fewer than 8 valid samples arrive. Transitions
+take 150 ms. Sampling never waits indefinitely or stops based on error quality.
+Actual per-point sampling durations are stored alongside the unchanged quality results.
+Failed validation allows recording only after explicit confirmation, with Cancel as the
+default. The failed report, override timestamp/reasons and confirmation event remain in
+the session files; no quality result is promoted to a pass. SDK calibration, completed
+validation, consent, live samples and matching display geometry remain mandatory.
+Best-window metrics do not change the quality thresholds. The demo-style mean-ACC rating is
 separate, and this tool filters D3 inputs by SDK validity rather than finite coordinates alone.
 SDK inference timestamps are mapped from browser performance.now() to Qt perf_counter_ns()
 using minimum-RTT probes; they are not hardware exposure timestamps.

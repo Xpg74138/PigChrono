@@ -3,9 +3,9 @@ import sys
 import time
 
 import pytest
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QPoint, Qt, QTimer
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QScrollArea
+from PySide6.QtWidgets import QMessageBox, QScrollArea
 from test_workbench import app as app
 from test_workbench import window as window
 
@@ -77,6 +77,175 @@ def test_recording_requires_validation_and_anonymous_participant(window):
     gaze.dialog.annotator.clear()
     gaze.start_recording()
     assert gaze.session is None and "匿名" in gaze.state
+
+
+def unqualified_validation(gaze):
+    gaze.validation = validation_result(
+        [
+            dict(point=index, valid=True, screen_norm_xy=point)
+            for index, point in enumerate(VALIDATION_POINTS)
+            for _ in range(7)
+        ],
+        gaze.screen_rect[2:],
+    )
+    gaze.validation["failure_reasons"] = ["点位有效样本少于8"]
+    gaze.update_controls()
+    return gaze.validation
+
+
+@pytest.mark.parametrize("approve", [False, True])
+def test_unqualified_recording_requires_confirmation_and_preserves_failed_report(
+    window, monkeypatch, approve
+):
+    originals = {path.name: path.read_bytes() for path in window.frame_dir.iterdir()}
+    gaze = prepare(window)
+    report = unqualified_validation(gaze)
+    before = json.dumps(report, sort_keys=True)
+    prompts = []
+
+    def confirm(validation):
+        prompts.append(validation)
+        return approve
+
+    monkeypatch.setattr(gaze.dialog, "confirm_unqualified_recording", confirm)
+    assert gaze.dialog.record.isEnabled()
+    assert "未达标" in gaze.dialog.record.text()
+    gaze.start_recording()
+    assert prompts == [report]
+    assert json.dumps(report, sort_keys=True) == before
+    if approve:
+        session = gaze.session
+        assert session is not None and "验证未达标" in gaze.state
+        gaze.toggle_pause()
+        assert "验证未达标" in gaze.state
+        gaze.toggle_pause()
+        gaze.poll()
+        assert "验证未达标" in gaze.state
+        gaze.finish_session("test", tail_complete=True)
+        metadata = json.loads((session.path / "session.json").read_text())
+        assert metadata["validation"] == report and not metadata["validation"]["passed"]
+        override = metadata["validation_override"]
+        assert override["confirmed"] is True and override["confirmed_ns"] > 0
+        assert override["failure_reasons"] == report["failure_reasons"]
+        events = [
+            json.loads(line) for line in (session.path / "events.jsonl").read_text().splitlines()
+        ]
+        assert sum(event["type"] == "validation_override_confirmed" for event in events) == 1
+    else:
+        assert gaze.session is None and "已取消" in gaze.state
+        assert not list(window.frame_dir.parent.glob("*__gaze"))
+    assert originals == {path.name: path.read_bytes() for path in window.frame_dir.iterdir()}
+    assert not window.paths()["annotations"].exists()
+
+
+@pytest.mark.parametrize("approve", [False, True])
+def test_unqualified_confirmation_has_explicit_choice_and_cancel_default(window, app, approve):
+    gaze = prepare(window)
+    report = unqualified_validation(gaze)
+    observed = {}
+
+    def choose():
+        box = app.activeModalWidget()
+        observed["warning"] = box.icon() == QMessageBox.Warning
+        observed["default_cancel"] = box.buttonRole(box.defaultButton()) == QMessageBox.RejectRole
+        observed["reason"] = report["failure_reasons"][0] in box.informativeText()
+        role = QMessageBox.AcceptRole if approve else QMessageBox.RejectRole
+        button = next((b for b in box.buttons() if box.buttonRole(b) == role), None)
+        if button:
+            button.click()
+        else:
+            box.reject()
+
+    QTimer.singleShot(0, choose)
+    assert gaze.dialog.confirm_unqualified_recording(report) is approve
+    assert observed == dict(warning=True, default_cancel=True, reason=True)
+    assert not report["passed"]
+
+
+@pytest.mark.parametrize(
+    "missing", ["calibration", "ready", "validation", "consent", "samples", "stale", "busy"]
+)
+def test_unqualified_override_never_bypasses_recording_prerequisites(window, monkeypatch, missing):
+    gaze = prepare(window)
+    unqualified_validation(gaze)
+
+    def unexpected_prompt(report):
+        pytest.fail("Missing recording prerequisites must be checked before offering an override")
+
+    monkeypatch.setattr(gaze.dialog, "confirm_unqualified_recording", unexpected_prompt)
+    if missing == "calibration":
+        gaze.calibrated = False
+    elif missing == "ready":
+        gaze.ready = False
+    elif missing == "validation":
+        gaze.validation = None
+    elif missing == "consent":
+        gaze.dialog.consent.blockSignals(True)
+        gaze.dialog.consent.setChecked(False)
+        gaze.dialog.consent.blockSignals(False)
+    elif missing == "samples":
+        gaze.last_sample_ns = None
+    elif missing == "stale":
+        gaze.last_sample_ns = time.perf_counter_ns() - 4_000_000_000
+    else:
+        gaze.phase = "validation"
+    gaze.update_controls()
+    assert not gaze.dialog.record.isEnabled()
+    gaze.start_recording()
+    assert gaze.session is None and not list(window.frame_dir.parent.glob("*__gaze"))
+
+
+@pytest.mark.parametrize("change", ["stale", "consent", "validation", "display"])
+def test_recording_rechecks_prerequisites_after_modal_confirmation(window, monkeypatch, change):
+    gaze = prepare(window)
+    unqualified_validation(gaze)
+
+    def confirm(report):
+        if change == "stale":
+            gaze.last_sample_ns = time.perf_counter_ns() - 4_000_000_000
+        elif change == "consent":
+            gaze.dialog.consent.setChecked(False)
+        elif change == "validation":
+            gaze.validation = dict(report)
+        else:
+            monkeypatch.setattr(gaze, "monitor_signature", lambda: ["changed"])
+        return True
+
+    monkeypatch.setattr(gaze.dialog, "confirm_unqualified_recording", confirm)
+    gaze.start_recording()
+    assert gaze.session is None and not list(window.frame_dir.parent.glob("*__gaze"))
+
+
+def test_recording_button_tracks_live_samples_without_locking_manual_annotation(
+    window, monkeypatch
+):
+    gaze = prepare(window)
+    unqualified_validation(gaze)
+    monkeypatch.setattr(gaze.dialog, "confirm_unqualified_recording", lambda report: False)
+    gaze.start_recording()
+    assert gaze.session is None
+    gaze.last_sample_ns = time.perf_counter_ns() - 4_000_000_000
+    gaze.poll()
+    assert not gaze.dialog.record.isEnabled()
+    gaze.last_sample_ns = time.perf_counter_ns()
+    gaze.poll()
+    assert gaze.dialog.record.isEnabled()
+    window.assign_label("standing")
+    assert window.mark_start() and window.mark_end()
+    assert len(window.events) == 1
+
+
+def test_qualified_recording_needs_no_override_confirmation(window, monkeypatch):
+    gaze = prepare(window)
+
+    def unexpected_prompt(report):
+        pytest.fail("A passed report must not require a quality override")
+
+    monkeypatch.setattr(gaze.dialog, "confirm_unqualified_recording", unexpected_prompt)
+    gaze.start_recording()
+    session = gaze.session
+    assert session is not None and session.metadata["validation_override"] is None
+    gaze.finish_session("test", tail_complete=True)
 
 
 def test_recording_aligns_delayed_samples_and_does_not_modify_seg(window, app):
@@ -322,7 +491,10 @@ def test_screenshot_preset_restores_parameters_without_overwriting_screen_or_key
     assert not ui.official_preset.isEnabled() and not ui.click_preset.isEnabled()
 
 
-def test_validation_uses_demo_timing_and_never_waits_for_minimum_sample_count(window, monkeypatch):
+@pytest.mark.parametrize("accepted", [0, 7])
+def test_validation_extends_low_sample_points_but_always_stops_at_four_seconds(
+    window, monkeypatch, accepted
+):
     dialog = TargetDialog(window.screen(), "validation", window, points=[(0.2, 0.2), (0.8, 0.8)])
     now = 10_000_000_000
     monkeypatch.setattr(time, "perf_counter_ns", lambda: now)
@@ -334,13 +506,78 @@ def test_validation_uses_demo_timing_and_never_waits_for_minimum_sample_count(wi
     dialog.tick()
     assert dialog.stage == "sampling"
     assert dialog.current_target["from_ns"] == now
-    assert dialog.current_target["until_ns"] == now + 1_500_000_000
+    assert dialog.current_target["until_ns"] == now + 4_000_000_000
+    dialog.sample_progress(dialog.current_target["target_id"], accepted)
     now += 1_500_000_000
     dialog.tick()
-    assert dialog.stage == "transition" and dialog.accepted == 0
+    assert dialog.stage == "sampling"
+    now += 2_499_000_000
+    dialog.tick()
+    assert dialog.stage == "sampling"
+    now += 1_000_000
+    dialog.tick()
+    assert dialog.stage == "transition" and dialog.accepted == accepted
     now += 150_000_000
     dialog.tick()
     assert dialog.index == 1 and dialog.stage == "settling"
+    dialog.reject()
+
+
+def test_validation_with_enough_samples_still_collects_at_least_one_and_a_half_seconds(
+    window, monkeypatch
+):
+    dialog = TargetDialog(window.screen(), "validation", window, points=[(0.5, 0.5)])
+    now = 10_000_000_000
+    monkeypatch.setattr(time, "perf_counter_ns", lambda: now)
+    dialog.presented, dialog.stage = True, "ready"
+    dialog.begin_sampling()
+    closed = []
+    dialog.pointClosed.connect(closed.append)
+    dialog.sample_progress(dialog.current_target["target_id"], 12)
+    now += 1_499_000_000
+    dialog.tick()
+    assert dialog.stage == "sampling"
+    now += 1_000_000
+    dialog.tick()
+    assert dialog.stage == "transition" and closed[0]["until_ns"] == now
+    dialog.reject()
+
+
+def test_low_fps_validation_keeps_extended_samples_and_records_actual_window(window, monkeypatch):
+    gaze = prepare(window)
+    gaze.phase, gaze.validation = "validation", None
+    dialog = TargetDialog(window.screen(), "validation", window, points=[(0.5, 0.5)])
+    gaze.target_dialog = dialog
+    dialog.pointPresented.connect(gaze.target_presented)
+    dialog.pointClosed.connect(gaze.target_closed)
+    now = 10_000_000_000
+    monkeypatch.setattr(time, "perf_counter_ns", lambda: now)
+    dialog.presented, dialog.stage = True, "ready"
+    dialog.begin_sampling()
+    point = dialog.current_target["xy"]
+    for sequence in range(1, 8):
+        now += 200_000_000
+        gaze.sample(dict(sequence=sequence, capture_ns=now, valid=True, screen_norm_xy=point))
+    now += 100_000_000
+    # A sample with invalid coordinates must not count toward the target.
+    gaze.sample(dict(sequence=8, capture_ns=now, valid=True, screen_norm_xy=None))
+    dialog.tick()
+    assert dialog.stage == "sampling" and dialog.accepted == 7
+    now += 100_000_000
+    gaze.sample(dict(sequence=9, capture_ns=now, valid=True, screen_norm_xy=point))
+    dialog.tick()
+    assert dialog.stage == "transition" and dialog.accepted == 8
+    assert gaze.validation_windows[0]["until_ns"] == now
+    gaze.targets_completed()
+    now += 100_000_000
+    gaze.sample(dict(sequence=10, capture_ns=now, valid=False, screen_norm_xy=None))
+    assert gaze.validation["passed"] and gaze.validation["point_valid_counts"] == [8]
+    assert gaze.validation["points"][0]["sampling_ms"] == 1600
+    assert gaze.validation["points"][0]["total_count"] == 9
+    protocol = gaze.validation["protocol"]
+    assert protocol["sampling_min_ms"] == 1500 and protocol["sampling_max_ms"] == 4000
+    assert protocol["minimum_valid_samples"] == 8
+    assert protocol["timing"] == "bounded-duration-valid-sample-count"
     dialog.reject()
 
 

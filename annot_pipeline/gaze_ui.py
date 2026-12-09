@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QScrollArea,
     QSlider,
@@ -32,7 +33,17 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from annot_pipeline.gaze_data import QUALITY_LABELS, VALIDATION_POINTS, digest, load_trace
+from annot_pipeline.gaze_data import (
+    QUALITY_LABELS,
+    VALIDATION_MAX_SAMPLING_MS,
+    VALIDATION_MIN_SAMPLES,
+    VALIDATION_MIN_SAMPLING_MS,
+    VALIDATION_POINTS,
+    VALIDATION_SETTLING_MS,
+    VALIDATION_TRANSITION_MS,
+    digest,
+    load_trace,
+)
 
 
 class GazeSetupDialog(QDialog):
@@ -150,7 +161,7 @@ class GazeSetupDialog(QDialog):
         self.threshold.setSuffix(" %")
         self.threshold.setToolTip("独立验证中位误差上限，占屏幕对角线的百分比；P95 不超过其两倍。")
         form.addRow("全样本质检门限", self.threshold)
-        form.addRow("验证协议", QLabel("13随机点 · 稳定0.5秒 + 采样1.5秒 · D3单独报告"))
+        form.addRow("验证协议", QLabel("13随机点 · 稳定0.5秒 · 采样1.5～4秒，至少8个有效样本"))
         form_widget = QWidget()
         form_widget.setLayout(form)
         settings_scroll = QScrollArea()
@@ -276,6 +287,20 @@ class GazeSetupDialog(QDialog):
             raise ValueError("请完整填写屏幕宽、高和眼屏距离（cm），或全部留空。")
         return dict(width_cm=values[0], height_cm=values[1], distance_cm=values[2])
 
+    def confirm_unqualified_recording(self, validation):
+        box = QMessageBox(self)
+        box.setWindowTitle("验证未达标")
+        box.setIcon(QMessageBox.Warning)
+        box.setText("本次眼动验证未达标，仍要开始记录吗？")
+        reasons = validation.get("failure_reasons") or ["请查看验证点位报告。"]
+        box.setInformativeText("\n".join(reasons) + "\n\n未达标结果和本次确认将保存在会话中。")
+        proceed = box.addButton("仍然记录", QMessageBox.AcceptRole)
+        cancel = box.addButton("取消", QMessageBox.RejectRole)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        box.exec()
+        return box.clickedButton() is proceed
+
     def done(self, result):
         self.controller.disconnect_camera()
         super().done(result)
@@ -310,8 +335,9 @@ class TargetDialog(QDialog):
         self.painted_ns = 0
         self.current_target = None
         self.accepted = 0
-        self.minimum_duration_ns = 1_500_000_000
-        self.settling_duration_ns = 500_000_000
+        self.minimum_duration_ns = VALIDATION_MIN_SAMPLING_MS * 1_000_000
+        self.maximum_duration_ns = VALIDATION_MAX_SAMPLING_MS * 1_000_000
+        self.settling_duration_ns = VALIDATION_SETTLING_MS * 1_000_000
         self.transition_until_ns = 0
         self.quality_hint = ""
 
@@ -347,7 +373,7 @@ class TargetDialog(QDialog):
                 (position.y() - screen.y()) / screen.height(),
             ],
             from_ns=now,
-            until_ns=now + self.minimum_duration_ns,
+            until_ns=now + self.maximum_duration_ns,
         )
         self.accepted = 0
         self.pointPresented.emit(dict(self.current_target))
@@ -368,10 +394,12 @@ class TargetDialog(QDialog):
             self.stage = "ready"
             self.begin_sampling()
         elif self.stage == "sampling":
-            if now >= self.current_target["until_ns"]:
+            minimum_elapsed = now - self.current_target["from_ns"] >= self.minimum_duration_ns
+            enough_samples = self.accepted >= VALIDATION_MIN_SAMPLES
+            if now >= self.current_target["until_ns"] or (minimum_elapsed and enough_samples):
                 self.close_point()
                 self.stage = "transition"
-                self.transition_until_ns = now + 150_000_000
+                self.transition_until_ns = now + VALIDATION_TRANSITION_MS * 1_000_000
         elif self.stage == "transition" and now >= self.transition_until_ns:
             self.next_point()
         self.update()
@@ -404,7 +432,10 @@ class TargetDialog(QDialog):
         hint = {
             "settling": "先稳定注视圆点",
             "ready": "自动采样",
-            "sampling": f"采集 1.5 秒 · 有效样本 {self.accepted} · 保持头部不动",
+            "sampling": (
+                f"有效样本 {self.accepted}/{VALIDATION_MIN_SAMPLES} · "
+                f"最长{VALIDATION_MAX_SAMPLING_MS / 1000:g}秒 · 保持头部不动"
+            ),
             "transition": f"已采集 {self.accepted} 个有效样本 · 即将换点",
         }[self.stage]
         painter.drawText(

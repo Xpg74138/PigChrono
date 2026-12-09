@@ -80,6 +80,8 @@ Open **Gaze** (`Ctrl+Shift+G`), enter your personal Project Key, participant ID 
 screen geometry. Defaults are 13 randomized points, automatic sampling, penalty 30,
 latency 78 ms and 1-Euro beta 0.005. Independent validation uses 13 random targets.
 Recording links gaze to frames, subjects, labels and revisions; offline replay is available.
+Validation extends sampling at low frame rates. Failed validation permits recording after
+explicit confirmation, preserving both the quality results and the override audit trail.
 
 Capture requires network access and official project authorization; calibration may consume
 credits. No demonstration key is included; keys are memory-only and never saved in recordings.

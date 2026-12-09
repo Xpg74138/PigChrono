@@ -12,11 +12,17 @@ from PySide6.QtWidgets import QApplication, QFileDialog
 from annot_pipeline import __version__
 from annot_pipeline.gaze_data import (
     QUALITY_LABELS,
+    VALIDATION_MAX_SAMPLING_MS,
+    VALIDATION_MIN_SAMPLES,
+    VALIDATION_MIN_SAMPLING_MS,
+    VALIDATION_SETTLING_MS,
+    VALIDATION_TRANSITION_MS,
     DisplayHistory,
     GazeSession,
     digest,
     project_sample,
     validation_result,
+    xy,
 )
 from annot_pipeline.gaze_metrics import d3_metrics, d3_summary
 from annot_pipeline.gaze_ui import (
@@ -110,6 +116,8 @@ class GazeController(QObject):
         self.invalidate_validation()
 
     def set_state(self, text):
+        if self.session and self.session.metadata.get("validation_override"):
+            text += " · 验证未达标"
         self.state = text
         self.update_controls()
 
@@ -146,14 +154,13 @@ class GazeController(QObject):
         ui.connect_button.setEnabled(self.process is None)
         ui.calibrate.setEnabled(self.ready and not busy)
         ui.validate.setEnabled(self.calibrated and not busy)
-        ui.record.setEnabled(
-            bool(
-                self.ready
-                and self.validation
-                and self.validation["passed"]
-                and not busy
-                and self.window.frames
-            )
+        unqualified = bool(self.validation and not self.validation["passed"])
+        ui.record.setText("仍然记录（未达标）" if unqualified else "开始记录")
+        blocker = self.recording_blocker()
+        ui.record.setEnabled(blocker is None)
+        ui.record.setToolTip(
+            blocker
+            or ("确认后记录；保留未达标结果。" if unqualified else "开始记录眼动与标注上下文。")
         )
         ui.pause.setEnabled(recording and self.closing_ns is None)
         ui.pause.setText("继续记录" if self.paused else "暂停记录")
@@ -386,8 +393,11 @@ class GazeController(QObject):
         )
         self.validation["calibration"] = self.backend.get("calibration", {})
         physical = self.validation["physical_geometry"]
-        if physical:
-            for point in self.validation["points"]:
+        windows = {target["index"]: target for target in self.validation_windows}
+        for point in self.validation["points"]:
+            target = windows[point["index"]]
+            point["sampling_ms"] = (target["until_ns"] - target["from_ns"]) / 1_000_000
+            if physical:
                 point["d3"] = d3_metrics(
                     [s for s in self.validation_samples if s["point"] == point["index"]],
                     point["target"],
@@ -397,10 +407,12 @@ class GazeController(QObject):
         self.validation["d3_summary"] = d3_summary(self.validation["points"])
         self.validation["protocol"] = dict(
             target_count=len(self.validation_windows),
-            settling_ms=500,
-            sampling_ms=1500,
-            transition_ms=150,
-            timing="fixed-duration-no-sample-count-wait",
+            settling_ms=VALIDATION_SETTLING_MS,
+            sampling_min_ms=VALIDATION_MIN_SAMPLING_MS,
+            sampling_max_ms=VALIDATION_MAX_SAMPLING_MS,
+            minimum_valid_samples=VALIDATION_MIN_SAMPLES,
+            transition_ms=VALIDATION_TRANSITION_MS,
+            timing="bounded-duration-valid-sample-count",
         )
         self.validation["camera_resolution"] = [
             self.backend.get("camera_width"),
@@ -432,10 +444,12 @@ class GazeController(QObject):
             )
         reasons = []
         missing = [
-            str(point["index"] + 1) for point in result["points"] if point["valid_count"] < 8
+            str(point["index"] + 1)
+            for point in result["points"]
+            if point["valid_count"] < VALIDATION_MIN_SAMPLES
         ]
         if missing:
-            reasons.append("点位 " + ",".join(missing) + " 有效样本少于8")
+            reasons.append("点位 " + ",".join(missing) + f" 有效样本少于{VALIDATION_MIN_SAMPLES}")
         if result["valid_ratio"] < 0.7:
             reasons.append(f"有效率 {result['valid_ratio']:.0%} <70%")
         if med is not None and med > result["max_error_percent"]:
@@ -446,7 +460,7 @@ class GazeController(QObject):
         self.set_state(
             "SDK 校准已完成 · 全样本质检通过 · 可以记录"
             if result["passed"]
-            else "SDK 校准已完成 · 全样本质检未通过 · " + "；".join(reasons)
+            else "SDK 校准已完成 · 验证未达标，可确认后记录 · " + "；".join(reasons)
         )
 
     def show_validation_report(self):
@@ -493,7 +507,9 @@ class GazeController(QObject):
                 self.validation_samples.append(dict(sample, point=target["index"]))
                 if self.target_dialog:
                     accepted = sum(
-                        s["point"] == target["index"] and bool(s.get("valid"))
+                        s["point"] == target["index"]
+                        and bool(s.get("valid"))
+                        and xy(s.get("screen_norm_xy")) is not None
                         for s in self.validation_samples
                     )
                     self.target_dialog.sample_progress(target.get("target_id"), accepted)
@@ -599,27 +615,59 @@ class GazeController(QObject):
                 )
                 self.last_revision = signature
 
-    def start_recording(self):
-        if self.session or not self.ready or not self.validation or not self.validation["passed"]:
-            return
+    def recording_blocker(self):
+        if self.session or self.phase:
+            return "请先完成当前校准、验证或记录。"
+        if not self.ready or not self.calibrated:
+            return "请先连接摄像头并完成 SDK 校准。"
+        if not self.validation:
+            return "请先完成独立验证。"
         if not self.dialog or not self.dialog.consent.isChecked():
-            self.set_state("请先同意本机眼动采集。")
-            return
+            return "请先同意本机眼动采集。"
         w = self.window
         if (
             not w.frames
             or w.screen() != self.monitor
             or self.monitor_signature() != self.screen_signature
         ):
-            self.set_state("请在已校准的显示器打开片段；显示设置变化后须重新连接并校准。")
-            return
+            return "请在已校准的显示器打开片段；显示设置变化后须重新连接并校准。"
         if not self.dialog.annotator.text().strip():
-            self.set_state("请填写匿名标注者编号。")
-            return
+            return "请填写匿名标注者编号。"
         if not self.last_sample_ns or time.perf_counter_ns() - self.last_sample_ns > 3_000_000_000:
-            self.set_state("摄像头没有实时样本，请重新连接。")
+            return "摄像头没有实时样本，请重新连接。"
+        return None
+
+    def start_recording(self):
+        blocker = self.recording_blocker()
+        if blocker:
+            self.set_state(blocker)
             return
+        validation = self.validation
+        unqualified = not validation["passed"]
+        if unqualified:
+            if not self.dialog.confirm_unqualified_recording(validation):
+                self.set_state("已取消记录 · 可重新验证或确认后记录。")
+                return
+            # A modal confirmation runs the Qt event loop. Recheck consent,
+            # calibration, display geometry and live samples after it closes.
+            blocker = self.recording_blocker()
+            if blocker:
+                self.set_state(blocker)
+                return
+            if self.validation is not validation:
+                self.set_state("验证结果已变化，请重新确认后记录。")
+                return
+        w = self.window
         now = time.perf_counter_ns()
+        override = (
+            dict(
+                confirmed=True,
+                confirmed_ns=now,
+                failure_reasons=list(validation.get("failure_reasons", [])),
+            )
+            if unqualified
+            else None
+        )
         metadata = dict(
             app_version=__version__,
             frames_directory=w.frame_dir.name,
@@ -634,7 +682,8 @@ class GazeController(QObject):
             screen=self.screen_signature,
             physical_geometry=self.dialog.physical_geometry(),
             screen_rect_logical=self.screen_rect,
-            validation=self.validation,
+            validation=validation,
+            validation_override=override,
             start_ns=now,
             annotation_file=w.paths()["annotations"].name,
         )
@@ -647,6 +696,8 @@ class GazeController(QObject):
         self.paused, self.closing_ns, self.last_revision = False, None, None
         self.record_windows = [[now, None]]
         self.dialog.hide()
+        if override:
+            self.log_event("validation_override_confirmed", **override)
         self.log_event("record_start")
         self.revision()
         if self.session is None:
@@ -701,6 +752,8 @@ class GazeController(QObject):
         self.closing_ns = None
 
     def poll(self):
+        if self.dialog and not self.session:
+            self.dialog.record.setEnabled(self.recording_blocker() is None)
         if (
             self.phase == "validation"
             and self.validation_deadline

@@ -17,6 +17,11 @@ from statistics import median
 
 SCHEMA = "pig-gaze/1.0"
 VALIDATION_POINTS = [(0.2, 0.3), (0.7, 0.2), (0.8, 0.7), (0.3, 0.8), (0.55, 0.6)]
+VALIDATION_MIN_SAMPLES = 8
+VALIDATION_MIN_SAMPLING_MS = 1500
+VALIDATION_MAX_SAMPLING_MS = 4000
+VALIDATION_SETTLING_MS = 500
+VALIDATION_TRANSITION_MS = 150
 QUALITY_LABELS = {
     "uncalibrated": "尚未完成校准",
     # Keep legacy issue names readable in existing recordings; the official SDK
@@ -107,7 +112,7 @@ def validation_result(
                 median_error_percent=point_median,
                 p95_error_percent=point_p95,
                 passed=bool(
-                    len(valid) >= 8
+                    len(valid) >= VALIDATION_MIN_SAMPLES
                     and point_p95 is not None
                     and point_p95 <= 2 * max_error_percent
                     and point_median <= max_error_percent
@@ -155,7 +160,7 @@ def validation_result(
     }
     result["passed"] = bool(
         errors
-        and min(counts) >= 8
+        and min(counts) >= VALIDATION_MIN_SAMPLES
         and result["valid_ratio"] >= 0.7
         and result["median_error_percent"] <= max_error_percent
         and result["p95_error_percent"] <= 2 * max_error_percent
