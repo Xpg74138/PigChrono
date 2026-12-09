@@ -251,7 +251,8 @@ def test_d3_summary_uses_demo_rating_without_modifying_quality_gate(accuracy, gr
     assert d3_summary([dict(d3=None)]) is None
 
 
-def test_javascript_transport_contract_with_fake_sdk_without_camera_or_network(tmp_path):
+@pytest.mark.parametrize("provider", ["webgpu-worker", "wasm-cpu-3threads-worker"])
+def test_javascript_transport_contract_with_fake_sdk_without_camera_or_network(tmp_path, provider):
     node = shutil.which("node")
     if not node:
         pytest.skip("Node is needed for the JavaScript transport contract check")
@@ -275,8 +276,9 @@ globalThis.QWebChannel=function(_,cb){this.task=cb({objects:{pigchrono:fakeBridg
 globalThis.window={GazeFollower2:{isPaused:false,isCalibrated:false,
  async register(c){calls.push(['register',c.participant_id])},
  setGazeListener(fn){this.listener=fn},setStatsListener(fn){this.statsListener=fn},
- async begin(){calls.push(['begin'])},
- estimator:{activeExecutionProvider:'wasm-cpu-3threads-worker'},
+ async begin(progress,options){calls.push(['begin',options])},
+ estimator:{activeExecutionProvider:null},
+ setLissajousSpeed(speed){calls.push(['pursuit-speed',speed])},
  showVideo(){},showPredictionPoints(){},videoElement:{},overlayCanvas:{},
  setTrackingArea(area){calls.push(['area',area.width,area.height])},
  setCalibrationPenalty(x){this.penalty=x},getCalibrationPenalty(){return this.penalty},
@@ -305,16 +307,40 @@ subscriber(JSON.stringify({command:'begin_calibration',settings:{mode:'13-point'
 await new Promise(r=>setImmediate(r));
 const clickOptions=window.GazeFollower2.options;
 window.GazeFollower2.listener(null,null);window.GazeFollower2.options.onFinish();
+for (const count of [5,9,28]) {
+    subscriber(JSON.stringify({command:'begin_calibration',settings:{mode:`${count}-point`,method:'click',
+     order:'random',latency:78,penalty:30,beta:.005,smoothing:true}}));
+    await new Promise(r=>setImmediate(r));
+    window.GazeFollower2.options.onPoint({index:0,total:count});
+    window.GazeFollower2.listener(null,null);
+}
+subscriber(JSON.stringify({command:'begin_calibration',settings:{mode:'lissajous',method:'click',
+ pursuit_speed:250,order:'random',latency:78,penalty:30,beta:.005,smoothing:true}}));
+await new Promise(r=>setImmediate(r));
+const pursuitOptions=window.GazeFollower2.options;
+pursuitOptions.onPoint({index:0,total:1});
+// Official continuous motion calls onPoint each animation frame. Do not flood Qt.
+const before=messages.filter(m=>m.type==='calibration_progress').length;
+for (let i=0;i<60;i++) {fakeNow+=1;pursuitOptions.onPoint({index:0,total:1})}
+const progressFlood=messages.filter(m=>m.type==='calibration_progress').length-before;
+fakeNow+=300;pursuitOptions.onProgress({index:0,total:1,progress:40});
+window.GazeFollower2.listener(null,null);
 subscriber(JSON.stringify({command:'stop'}));
 window.GazeFollower2.listener(null,null);
-console.log(JSON.stringify({calls,messages,clickOptions}));
+console.log(JSON.stringify({calls,messages,clickOptions,pursuitOptions,progressFlood}));
 """
     script = tmp_path / "host-contract.mjs"
-    script.write_text(prelude + source + ending)
+    backend = f"window.GazeFollower2.estimator.activeExecutionProvider={json.dumps(provider)};\n"
+    script.write_text(prelude + backend + source + ending)
     result = subprocess.run(
         [node, str(script)], capture_output=True, text=True, check=True, timeout=10
     )
     data = json.loads(result.stdout)
+    assert [call for call in data["calls"] if call[0] == "begin"] == [
+        ["begin", {"delegate": "GPU"}]
+    ]
+    assert sum(m["type"] == "ready" for m in data["messages"]) == 1
+    assert not any(m["type"] == "error" for m in data["messages"])
     assert ["calibrate", "13-point", "auto", 78, "random"] in data["calls"]
     assert ["filter", 0.6, 0.005, 1] in data["calls"]
     assert ["area", 1536, 960] in data["calls"]
@@ -323,15 +349,23 @@ console.log(JSON.stringify({calls,messages,clickOptions}));
         0.5,
         0.5,
     ]
-    assert sum(m["type"] == "calibrated" for m in data["messages"]) == 2
+    assert sum(m["type"] == "calibrated" for m in data["messages"]) == 6
     assert sum(m["type"] == "sample" for m in data["messages"]) == 1
     progress = [m for m in data["messages"] if m["type"] == "calibration_progress"]
     assert any(m["point_index"] == 0 and m["progress_percent"] == 50 for m in progress)
     assert any(m["inference_fps"] == 5 for m in progress)
     diagnostics = next(m for m in data["messages"] if m["type"] == "diagnostics")
-    assert diagnostics["execution_provider"] == "wasm-cpu-3threads-worker"
+    assert diagnostics["execution_provider"] == provider
     assert diagnostics["inference_ms"] == 180
     assert data["clickOptions"] == dict(clickSampleCount=24, preClickMs=200, postClickDelay=100)
+    for count in (5, 9, 28):
+        assert ["calibrate", f"{count}-point", "click", 78, "random"] in data["calls"]
+    assert ["pursuit-speed", 250] in data["calls"]
+    assert ["calibrate", "lissajous", "click", 78, "random"] in data["calls"]
+    assert data["pursuitOptions"] == {} and data["progressFlood"] == 0
+    smooth = [m for m in progress if m.get("mode") == "lissajous"]
+    assert smooth and all(m["point_count"] == 1 for m in smooth)
+    assert any(m["progress_percent"] == 40 for m in smooth)
     assert "fake-private-key" not in result.stdout and ["end"] in data["calls"]
 
 

@@ -86,6 +86,7 @@ class GazeController(QObject):
                 field.currentIndexChanged.connect(self.invalidate_calibration)
             self.dialog.penalty.valueChanged.connect(self.invalidate_calibration)
             self.dialog.beta.valueChanged.connect(self.invalidate_calibration)
+            self.dialog.pursuit_speed.valueChanged.connect(self.invalidate_calibration)
             self.dialog.project_key.textEdited.connect(self.invalidate_calibration)
             self.dialog.screen_width_cm.valueChanged.connect(self.invalidate_validation)
             self.dialog.screen_height_cm.valueChanged.connect(self.invalidate_validation)
@@ -140,6 +141,7 @@ class GazeController(QObject):
             field.setEnabled(not busy)
         for field in (ui.screen_width_cm, ui.screen_height_cm, ui.eye_distance_cm):
             field.setEnabled(not busy)
+        ui.update_mode_controls(busy)
         ui.report.setEnabled(bool(self.validation and self.validation.get("points")) and not busy)
         ui.connect_button.setEnabled(self.process is None)
         ui.calibrate.setEnabled(self.ready and not busy)
@@ -229,19 +231,29 @@ class GazeController(QObject):
         elif kind == "calibration_progress" and self.phase == "calibration":
             index, count = message.get("point_index", 0), message.get("point_count", 13)
             progress = message.get("progress_percent", 0)
-            self.set_state(f"SDK 校准 {index + 1}/{count} · 本点 {progress:.0f}%")
+            self.set_state(
+                f"SDK 平滑追随 · {progress:.0f}%"
+                if message.get("mode") == "lissajous"
+                else f"SDK 校准 {index + 1}/{count} · 本点 {progress:.0f}%"
+            )
         elif kind == "diagnostics":
             self.backend["diagnostics"] = {k: v for k, v in message.items() if k != "type"}
+            for key in ("camera_width", "camera_height", "camera_fps"):
+                if isinstance(message.get(key), (int, float)) and message[key] > 0:
+                    self.backend[key] = message[key]
             self.log_event("tracking_diagnostics", **self.backend["diagnostics"])
             if not message.get("face_detected"):
                 self.last_tracking_valid = False
             if self.dialog:
                 details = ["✓ 检测到人脸" if message.get("face_detected") else "未检测到人脸"]
+                camera_fps = self.backend.get("camera_fps")
+                if camera_fps:
+                    details.append(f"相机设定 {camera_fps:g} FPS")
                 fps, latency = message.get("inference_fps"), message.get("inference_ms")
                 if isinstance(fps, (int, float)):
                     details.append(f"推理 {fps:.1f} Hz")
                 if isinstance(latency, (int, float)):
-                    details.append(f"{latency:.0f} ms/帧")
+                    details.append(f"计算 {latency:.0f} ms")
                 provider = message.get("execution_provider", "unknown")
                 if provider.startswith("webgpu"):
                     details.append("WebGPU")
@@ -254,7 +266,11 @@ class GazeController(QObject):
                         else "CPU"
                     )
                 if fps is not None and 0 < fps < 10:
-                    details.append("⚠ 自动校准较慢，可切换点击采样")
+                    details.append(
+                        "⚠ 动态追随精度需验证"
+                        if self.dialog.point_count.currentData() == "lissajous"
+                        else "⚠ 自动校准较慢，可切换点击采样"
+                    )
                 self.dialog.camera_metrics.setText(" · ".join(details))
 
     def monitor_signature(self):

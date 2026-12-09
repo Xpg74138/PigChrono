@@ -78,9 +78,24 @@ class GazeSetupDialog(QDialog):
         self.annotator.setPlaceholderText("匿名编号，如 A01")
         form.addRow("标注者", self.annotator)
         self.point_count = QComboBox()
-        self.point_count.addItem("13 点（推荐）", 13)
+        self.point_count.addItem("5 点（快速）", 5)
         self.point_count.addItem("9 点", 9)
-        form.addRow("标定点阵", self.point_count)
+        self.point_count.addItem("13 点（推荐）", 13)
+        self.point_count.addItem("28 点（4×7网格）", 28)
+        self.point_count.addItem("平滑校准（连续追随）", "lissajous")
+        self.point_count.setCurrentIndex(self.point_count.findData(13))
+        form.addRow("标定方式", self.point_count)
+        self.pursuit_speed = QDoubleSpinBox()
+        self.pursuit_speed.setRange(50, 800)
+        self.pursuit_speed.setDecimals(0)
+        self.pursuit_speed.setSingleStep(25)
+        self.pursuit_speed.setValue(250)
+        self.pursuit_speed.setSuffix(" px/s")
+        self.pursuit_speed.setToolTip(
+            "官方连续平滑追随速度，默认250 CSS px/s；只用眼睛追随，保持头部稳定。与一欧元滤波不同。"
+        )
+        form.addRow("追随速度", self.pursuit_speed)
+        self.pursuit_label = form.labelForField(self.pursuit_speed)
         self.order, self.method, self.latency, self.smoothing = (QComboBox() for _ in range(4))
         self.order.addItem("随机顺序", "random")
         self.order.addItem("固定顺序", "sequential")
@@ -161,6 +176,9 @@ class GazeSetupDialog(QDialog):
         layout.addWidget(self.quality)
         self.camera_metrics = QLabel("GazeFollower2 · 未连接")
         self.camera_metrics.setWordWrap(True)
+        self.camera_metrics.setToolTip(
+            "相机FPS为轨道配置，不保证实际送帧率；推理Hz为SDK统计。计算耗时不一定包含送帧等待和调度，不能简单取倒数换算。"
+        )
         layout.addWidget(self.camera_metrics)
         self.status = QLabel("未连接")
         self.status.setWordWrap(True)
@@ -204,17 +222,31 @@ class GazeSetupDialog(QDialog):
         self.disconnect.clicked.connect(controller.disconnect_camera)
         self.replay.clicked.connect(controller.replay)
         self.report.clicked.connect(controller.show_validation_report)
+        self.point_count.currentIndexChanged.connect(lambda: controller.update_controls())
+        self.update_mode_controls()
 
     def calibration_settings(self):
-        return dict(
-            mode=f"{self.point_count.currentData()}-point",
-            order=self.order.currentData(),
-            method=self.method.currentData(),
+        smooth = self.point_count.currentData() == "lissajous"
+        settings = dict(
+            mode="lissajous" if smooth else f"{self.point_count.currentData()}-point",
+            order="random" if smooth else self.order.currentData(),
+            method="click" if smooth else self.method.currentData(),
             penalty=self.penalty.value(),
             latency=self.latency.currentData(),
             smoothing=self.smoothing.currentData(),
             beta=self.beta.value(),
         )
+        if smooth:
+            settings["pursuit_speed"] = self.pursuit_speed.value()
+        return settings
+
+    def update_mode_controls(self, busy=False):
+        smooth = self.point_count.currentData() == "lissajous"
+        for field in (self.order, self.method, self.click_preset):
+            field.setEnabled(not busy and not smooth)
+        self.pursuit_label.setVisible(smooth)
+        self.pursuit_speed.setVisible(smooth)
+        self.pursuit_speed.setEnabled(not busy and smooth)
 
     def restore_official_settings(self):
         for field, value in (
@@ -227,6 +259,7 @@ class GazeSetupDialog(QDialog):
             field.setCurrentIndex(field.findData(value))
         self.penalty.setValue(30)
         self.beta.setValue(0.005)
+        self.pursuit_speed.setValue(250)
 
     def clear_physical_geometry(self):
         for field in (self.screen_width_cm, self.screen_height_cm, self.eye_distance_cm):

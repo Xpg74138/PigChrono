@@ -17,6 +17,10 @@ WebSDK 2.4.0，由安装包内置的 QtWebEngine 运行。普通标注与历史�
    例如有效采样 5 Hz 时仅采样就约需 9 秒，不包含准备和换点时间。可用“切换点击采样”，
    使用官方 24 帧点击模式（200 ms 回溯、100 ms 切点延迟），不改写自动采样算法。
    “恢复截图参数”恢复以上标定参数，不覆盖实测尺寸、视距或密钥。
+   标定方式提供 5、9、13、28 点，以及官方 Lissajous 连续平滑追随。离散点支持随机/固定顺序、
+   自动/点击采样；平滑模式只需眼睛追随移动目标，禁用无关的点位顺序和点击方式。
+   平滑追随速度可设 50～800 CSS px/s，默认250，直接调用官方 `setLissajousSpeed`；
+   耗时由 SDK 按轨迹长度与速度决定，不固定为25秒。它与一欧元输出滤波是两个独立设置。
 6. 点击“独立验证（13点）”，按官方 Demo 节奏：每点稳定 0.5 秒、采样 1.5 秒、换点 0.15 秒，
    13 点约 28 秒（不含调度和接收尾部样本的延迟）。不再无限等待样本数，样本不足会如实报告。
 7. 验证通过后开始记录，正常播放、暂停、选择猪只和编辑标注。可在眼动面板暂停、继续或结束。
@@ -70,10 +74,16 @@ D3 汇总同时显示 Demo 的平均 ACC 评级：小于 1.3°“优秀”、小
 摄像头是否检测到人脸、实际推理 Hz、每帧耗时和 SDK 执行后端显示在眼动面板；全屏校准显示
 当前点、采集百分比与耗时。推理偏慢时提示取消休息或切换点击采样，不减少官方自动模式的样本数。
 推理 Hz 不等同于摄像头采集帧率，也不等同于有效特征采样率。
+相机 FPS 单列为摄像头轨道配置值，不代表实测送帧频率；SDK 计算毫秒也不一定包含送帧等待和
+线程调度，不能简单取倒数作为推理 Hz。低推理频率下平滑追随的精度需单独验证。
 
 本机页面使用 COOP/COEP 跨源隔离，使官方 SDK 在 CPU 回退时可以启用多线程 WASM；
 不关闭浏览器沙箱、不强制绕过 GPU 限制。实际是否使用 WebGPU 或多线程以 SDK 上报为准，
 未上报时不推断后端。该改动不保证所有设备获得相同加速。
+
+人脸关键点检测与官方 Demo 一样，通过 `begin(..., {delegate: 'GPU'})` 优先使用 GPU，
+初始化失败时由 SDK 回退到 CPU。眼动网络后端由 SDK 单独选择；面板的 WebGPU/CPU
+状态表示眼动网络实际后端，不表示人脸检测一定使用相同后端。
 
 ## 数据与回放
 
@@ -109,8 +119,15 @@ not a Python reimplementation. There is no fallback to GazeFollower 1.
 Official auto dwell collects 45 feature frames after 1.5 seconds of preparation; it is not
 a fixed 1.5-second trial. Click mode uses 24 frames with a 200 ms look-back and 100 ms
 transition delay. The reset preset preserves physical measurements and the private key.
+Calibration choices include 5/9/13/28-point grids and official Lissajous smooth pursuit.
+Pursuit speed is adjustable from 50 to 800 CSS px/s (default 250); duration is determined
+by the SDK trajectory, not forced to 25 seconds. Point order and click/dwell controls
+are disabled for pursuit. It is separate from output smoothing.
 Cross-origin isolation enables the SDK's multithreaded WASM fallback where supported;
 actual inference Hz/provider and per-point progress are shown, without forcing unsafe GPU flags.
+FaceLandmarker requests the GPU delegate like the official demo, with the SDK's CPU
+fallback retained. The gaze estimator selects its backend independently; the provider
+shown in the panel reports the gaze estimator, not the FaceLandmarker delegate.
 
 Independent validation uses 13 random targets and separately reports all-valid-sample
 errors and D3 best-window metrics. Each validation point settles for 500 ms, samples

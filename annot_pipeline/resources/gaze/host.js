@@ -9,6 +9,15 @@ const providers = new Set(['webgpu', 'webgpu-worker', 'wasm-worker', 'wasm-cpu-3
     'wasm-cpu-1thread', 'wasm-cpu-3threads-worker', 'wasm-cpu-1thread-worker']);
 const status = document.getElementById('status');
 const send = (message) => bridge.message(JSON.stringify(message));
+function cameraInfo() {
+    const track = sdk?.videoElement?.srcObject?.getVideoTracks?.()[0];
+    const settings = track?.getSettings?.() || {};
+    return {
+        camera_width: Number.isFinite(settings.width) ? settings.width : null,
+        camera_height: Number.isFinite(settings.height) ? settings.height : null,
+        camera_fps: Number.isFinite(settings.frameRate) ? settings.frameRate : null
+    };
+}
 const fail = (error) => {
     let detail = String(error?.message || '请检查网络、项目授权和额度');
     if (activeKey) detail = detail.split(activeKey).join('[密钥已隐藏]');
@@ -54,26 +63,31 @@ function calibrationFinished() {
 function calibrationProgress(point, force = false) {
     if (stopped || !calibrating) return;
     const now = performance.now();
+    const pursuit = calibrationSettings.mode === 'lissajous';
     const index = Number.isInteger(point.index) ? point.index : calibrationPoint?.point_index ?? 0;
     const changed = !calibrationPoint || calibrationPoint.point_index !== index;
     if (changed) pointStartedMs = now;
-    const total = Number.isInteger(point.total) && point.total > 0 ? point.total : parseInt(calibrationSettings.mode);
+    const total = pursuit ? 1 : Number.isInteger(point.total) && point.total > 0 ? point.total : parseInt(calibrationSettings.mode);
     let percent = changed ? 0 : calibrationPoint.progress_percent;
     if (Number.isFinite(point.collected) && point.target > 0) percent = point.collected / point.target * 100;
     else if (Number.isFinite(point.progress)) percent = point.progress;
-    calibrationPoint = {point_index: index, point_count: total,
+    calibrationPoint = {mode: calibrationSettings.mode, point_index: index, point_count: total,
         progress_percent: Math.min(100, Math.max(0, percent)), point_elapsed_ms: now - pointStartedMs};
     if (!changed && !force && now - lastProgressMs < 200) return;
     lastProgressMs = now;
     const fps = performanceInfo.inference_fps;
     const speed = fps === null ? '等待推理统计' : `推理 ${fps.toFixed(1)} Hz`;
-    const action = calibrationSettings.method === 'auto' ? '自动采样（45帧）' : '注视目标后点击（24帧）';
+    const action = pursuit ? `只用眼睛追随目标 · ${calibrationSettings.pursuit_speed} px/s` :
+        calibrationSettings.method === 'auto' ? '自动采样（45帧）' : '注视目标后点击（24帧）';
     let warning = '';
-    if ((fps !== null && fps < 10 && now - pointStartedMs > 4000) || now - pointStartedMs > 10000) {
+    if (pursuit && fps !== null && fps < 10) {
+        warning = ' · 推理偏慢，动态追随精度需独立验证';
+    } else if (!pursuit && ((fps !== null && fps < 10 && now - pointStartedMs > 4000) || now - pointStartedMs > 10000)) {
         warning = ' · 采样偏慢；可取消休息，再切换点击采样';
     }
-    status.textContent = `校准 ${index + 1}/${total} · ${Math.round(calibrationPoint.progress_percent)}% · ` +
-        `${action} · ${speed} · 本点 ${((now - pointStartedMs) / 1000).toFixed(1)}秒${warning}`;
+    const label = pursuit ? '平滑追随' : `校准 ${index + 1}/${total}`;
+    status.textContent = `${label} · ${Math.round(calibrationPoint.progress_percent)}% · ` +
+        `${action} · ${speed} · ${pursuit ? '已用' : '本点'} ${((now - pointStartedMs) / 1000).toFixed(1)}秒${warning}`;
     send({type: 'calibration_progress', ...calibrationPoint, ...performanceInfo});
 }
 function sample(data, ts) {
@@ -116,7 +130,7 @@ async function connect(config) {
             inference_ms: Number.isFinite(stats.totalMs) && stats.totalMs >= 0 ? stats.totalMs : null,
             execution_provider: providers.has(provider) ? provider : 'unknown'
         };
-        send({type: 'diagnostics', face_detected: !!stats.isFaceDetected, ...performanceInfo,
+        send({type: 'diagnostics', face_detected: !!stats.isFaceDetected, ...performanceInfo, ...cameraInfo(),
             cross_origin_isolated: globalThis.crossOriginIsolated === true,
             shared_array_buffer: typeof SharedArrayBuffer !== 'undefined'});
         if (calibrating && calibrationPoint) calibrationProgress({index: calibrationPoint.point_index}, true);
@@ -125,14 +139,17 @@ async function connect(config) {
         }
     });
     status.textContent = '正在加载官方模型；摄像头仅用于本机推理…';
-    await sdk.begin(progress => { status.textContent = `加载模型 ${Math.round(progress * 100)}%`; });
+    // Like the official demo, prefer GPU for FaceLandmarker. The SDK retains
+    // its own CPU fallback; the gaze estimator chooses its backend separately.
+    await sdk.begin(progress => { status.textContent = `加载模型 ${Math.round(progress * 100)}%`; },
+        {delegate: 'GPU'});
     if (stopped) { sdk.end(); return; }
     const anchor = document.getElementById('video-anchor');
     anchor.append(sdk.videoElement, sdk.overlayCanvas);
     sdk.showVideo(true);
     sdk.showPredictionPoints(true);
     status.textContent = '摄像头已连接，返回眼动面板开始校准';
-    send({type: 'ready'});
+    send({type: 'ready', ...cameraInfo()});
     setInterval(() => {
         if (!stopped && sdk.isPaused) {
             send({type: 'error', message: 'GazeFollower2 已暂停，请检查官方授权或项目额度。'});
@@ -158,14 +175,19 @@ async function command(message) {
         if (sdk.getCalibrationPenalty() !== config.penalty) throw new Error('Penalty not applied');
         sdk.setOneEuroFilter(0.6, config.beta, 1.0);
         sdk.enableGazeFilter = config.smoothing;
+        if (config.mode === 'lissajous') {
+            if (typeof sdk.setLissajousSpeed !== 'function') throw new Error('SDK 不支持平滑追随');
+            sdk.setLissajousSpeed(config.pursuit_speed);
+        }
         sdk.showVideo(false);
         sdk.showPredictionPoints(false);
         document.getElementById('video-anchor').style.display = 'none';
         status.textContent = '注视目标 · 取消可休息，之后重新连接标定';
-        const clickOptions = config.method === 'click' ? {clickSampleCount: 24, preClickMs: 200, postClickDelay: 100} : {};
+        const clickOptions = config.mode !== 'lissajous' && config.method === 'click' ?
+            {clickSampleCount: 24, preClickMs: 200, postClickDelay: 100} : {};
         sdk.startCalibration(config.mode, config.method, config.latency, config.order, {
             ...clickOptions,
-            onPoint: point => calibrationProgress(point, true),
+            onPoint: point => calibrationProgress(point, config.mode !== 'lissajous'),
             onProgress: point => calibrationProgress(point),
             onFinish: calibrationFinished
         });

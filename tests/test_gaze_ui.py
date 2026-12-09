@@ -223,6 +223,76 @@ def test_websdk_parameters_invalidate_previous_validation(window):
     assert not hasattr(gaze.dialog, "python") and not hasattr(gaze.dialog, "resolution")
 
 
+@pytest.mark.parametrize("count", [5, 9, 13, 28])
+def test_all_discrete_calibration_options_forward_real_sdk_mode(window, count):
+    gaze = prepare(window)
+    ui = gaze.dialog
+    ui.point_count.setCurrentIndex(ui.point_count.findData(count))
+    assert ui.calibration_settings()["mode"] == f"{count}-point"
+    assert "pursuit_speed" not in ui.calibration_settings()
+    assert ui.order.isEnabled() and ui.method.isEnabled()
+    assert ui.pursuit_speed.isHidden()
+
+
+def test_smooth_pursuit_uses_official_mode_speed_and_distinct_controls(window):
+    gaze = prepare(window)
+    ui = gaze.dialog
+    ui.point_count.setCurrentIndex(ui.point_count.findData("lissajous"))
+    assert not gaze.calibrated and gaze.validation is None
+    assert not ui.order.isEnabled() and not ui.method.isEnabled()
+    assert not ui.click_preset.isEnabled()
+    assert ui.pursuit_speed.isVisible() and ui.pursuit_speed.isEnabled()
+    assert ui.calibration_settings() == dict(
+        mode="lissajous",
+        method="click",
+        order="random",
+        pursuit_speed=250,
+        penalty=30,
+        latency=78,
+        smoothing=True,
+        beta=0.005,
+    )
+    ui.pursuit_speed.setValue(150)
+    assert ui.calibration_settings()["pursuit_speed"] == 150
+    gaze.phase = "calibration"
+    gaze.update_controls()
+    assert not ui.pursuit_speed.isEnabled()
+    gaze.message(
+        dict(
+            type="calibration_progress",
+            mode="lissajous",
+            point_index=0,
+            point_count=1,
+            progress_percent=40,
+        )
+    )
+    assert "平滑追随" in gaze.state and "40%" in gaze.state and "1/1" not in gaze.state
+    gaze.phase = None
+    ui.restore_official_settings()
+    assert ui.calibration_settings()["mode"] == "13-point"
+    assert ui.pursuit_speed.isHidden() and ui.order.isEnabled() and ui.method.isEnabled()
+
+
+def test_camera_configuration_fps_and_processing_rate_are_reported_separately(window):
+    gaze = prepare(window)
+    gaze.message(
+        dict(
+            type="diagnostics",
+            face_detected=True,
+            camera_fps=30,
+            camera_width=1280,
+            camera_height=720,
+            inference_fps=6.2,
+            inference_ms=54,
+            execution_provider="wasm-cpu-3threads-worker",
+        )
+    )
+    text = gaze.dialog.camera_metrics.text()
+    assert "相机设定 30 FPS" in text and "推理 6.2 Hz" in text
+    assert "计算 54 ms" in text and "3线程" in text
+    assert gaze.backend["camera_width"] == 1280
+
+
 def test_screenshot_preset_restores_parameters_without_overwriting_screen_or_key(window):
     gaze = prepare(window)
     ui = gaze.dialog
