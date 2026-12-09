@@ -20,6 +20,8 @@ WebSDK 2.4.0，由安装包内置的 QtWebEngine 运行。普通标注与历史�
 校准使用官方 `startCalibration`、`setCalibrationPenalty`、
 `setOneEuroFilter`，不在 Python 中重写回归或校准采样。SDK 在官方 CDN 中加载，
 没有复制或修改其二进制与模型。没有密钥、授权失败或 SDK 不可用时不会回退到旧版后端。
+按[官方 WebJS 文档](https://gazefollower.com/docs)处理校准完成时的 `(null, null)` 通知，
+它不是注视样本；与 `onFinish` 重复通知时只处理一次。缺少有效时间戳的样本不用于时间对齐。
 
 校准可能消耗官方项目额度，请先确认项目授权和计费规则。此功能不内置演示公共密钥。
 Project Key 仅保留于当前运行内存，不自动保存到配置，不进入轨迹文件、日志或 Git。
@@ -34,6 +36,8 @@ SDK 返回的是浏览器视口坐标，先按 `innerWidth/innerHeight` 归一�
 
 SDK 回调时间戳是浏览器推理起始时间，不是摄像头曝光时间。通过多次往返探测的最小 RTT，
 将 `performance.now()` 对齐到 Qt 的 `perf_counter_ns()`，并周期同步、保存同步不确定度。
+单次往返超过 100 ms 或响应过期时跳过该次同步，保留上次有效映射并在下周期重试，
+不会因此中断校准。首次连接仍须完成有效同步，否则不启用采集。
 为兼容旧轨迹格式，映射后的时间仍存于 `capture_ns`；新会话的
 `timestamp_source=sdk_inference_started_perf_clock` 明确标注了其含义。
 画面呈现时间也是软件近似，不能用于声称硬件级同步。
@@ -87,7 +91,9 @@ not a Python reimplementation. There is no fallback to GazeFollower 1.
 Independent validation uses 13 random targets and separately reports all-valid-sample
 errors and D3 best-window metrics. Best-window metrics do not loosen recording gates.
 SDK inference timestamps are mapped from browser performance.now() to Qt perf_counter_ns()
-using minimum-RTT probes; they are not hardware exposure timestamps. Fullscreen viewport
+using minimum-RTT probes; they are not hardware exposure timestamps.
+Delayed periodic clock probes are skipped without replacing the last good mapping;
+an initial successful synchronization remains mandatory. Fullscreen viewport
 dimensions are preserved while sampling in the background. Camera video is not saved.
 Existing annotation files and gaze replay remain compatible. Installer checks do not
 authorize the SDK, open cameras or establish real calibration accuracy.

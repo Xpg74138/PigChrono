@@ -26,10 +26,72 @@ def test_browser_clock_uses_minimum_round_trip_and_never_assumes_shared_epoch(mo
     assert len(clock.probes) == 16
 
 
-@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -1, 101])
-def test_browser_clock_rejects_invalid_or_excessive_uncertainty(bad):
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -1])
+def test_browser_clock_rejects_invalid_uncertainty(bad):
     with pytest.raises((ValueError, OverflowError)):
         BrowserClock().sync(1, time.perf_counter_ns(), bad)
+
+
+def test_browser_clock_skips_slow_and_stale_probes_without_losing_good_mapping(monkeypatch):
+    now = 100_000_000_000
+    monkeypatch.setattr(time, "perf_counter_ns", lambda: now)
+    clock = BrowserClock()
+    assert clock.sync(1000, str(now), 2) is True
+    previous = list(clock.probes)
+    assert clock.sync(1100, str(now), 400) is False
+    assert clock.sync(1100, str(now - 6_000_000_000), 2) is False
+    assert clock.probes == previous
+    assert clock.convert(1200) == (now + 200_000_000, 1)
+    assert clock.sync(1200, str(now), 1) is True
+
+
+def test_slow_initial_clock_probe_does_not_enable_unsynchronized_sampling():
+    clock = BrowserClock()
+    assert clock.sync(1000, str(time.perf_counter_ns()), 400) is False
+    assert not clock.probes
+    with pytest.raises(ValueError, match="尚未同步"):
+        clock.convert(1200)
+
+
+def test_periodic_clock_delay_during_calibration_does_not_disconnect_camera():
+    backend = WebBackend.__new__(WebBackend)
+    backend.closed = False
+    backend.clock_mapping = BrowserClock()
+    now = time.perf_counter_ns()
+    backend.clock_mapping.sync(1000, now, 2)
+    messages, failures = [], []
+    backend.controller = SimpleNamespace(message=messages.append, fail=failures.append)
+    backend.message(dict(type="clock_sync", midpoint_ms=1100, qt_ns=str(now), rtt_ms=400))
+    backend.message(
+        dict(type="clock_sync", midpoint_ms=1100, qt_ns=str(now - 6_000_000_000), rtt_ms=2)
+    )
+    backend.message(dict(type="sample", browser_ms=1200, sequence=1, valid=False))
+    assert not failures
+    assert messages[0]["capture_ns"] == now + 200_000_000
+    assert messages[0]["valid"] is False
+
+
+def test_web_transport_distinguishes_malformed_samples_from_clock_delays():
+    backend = WebBackend.__new__(WebBackend)
+    backend.closed = False
+    backend.clock_mapping = BrowserClock()
+    failures = []
+    backend.controller = SimpleNamespace(fail=failures.append)
+    backend.message(dict(type="clock_sync", midpoint_ms=None, qt_ns="not-a-clock", rtt_ms=2))
+    assert len(failures) == 1 and "计时同步" in failures[0]
+    assert "not-a-clock" not in failures[0]
+
+
+def test_web_transport_does_not_report_ready_without_initial_clock_sync():
+    backend = WebBackend.__new__(WebBackend)
+    backend.closed = False
+    backend.clock_mapping = BrowserClock()
+    backend.background = lambda: None
+    messages, failures = [], []
+    backend.controller = SimpleNamespace(message=messages.append, fail=failures.append)
+    backend.message(dict(type="ready"))
+    assert not messages
+    assert len(failures) == 1 and "计时尚未同步" in failures[0]
 
 
 def test_web_bridge_exposes_only_bounded_messages_not_file_or_process_access():
@@ -182,8 +244,16 @@ subscriber(JSON.stringify({command:'begin_calibration',settings:{mode:'13-point'
  order:'random',latency:78,penalty:30,beta:.005,smoothing:true}}));
 await new Promise(r=>setImmediate(r));
 window.GazeFollower2.isCalibrated=true;window.GazeFollower2.options.onFinish();
+window.GazeFollower2.listener(null,null);
+window.GazeFollower2.listener({x:768,y:480,valid:true},null);
+window.GazeFollower2.listener({x:768,y:480,valid:true},NaN);
 window.GazeFollower2.listener({x:768,y:480,valid:true},1200);
+subscriber(JSON.stringify({command:'begin_calibration',settings:{mode:'13-point',method:'auto',
+ order:'random',latency:78,penalty:30,beta:.005,smoothing:true}}));
+await new Promise(r=>setImmediate(r));
+window.GazeFollower2.listener(null,null);window.GazeFollower2.options.onFinish();
 subscriber(JSON.stringify({command:'stop'}));
+window.GazeFollower2.listener(null,null);
 console.log(JSON.stringify({calls,messages}));
 """
     script = tmp_path / "host-contract.mjs"
@@ -200,4 +270,67 @@ console.log(JSON.stringify({calls,messages}));
         0.5,
         0.5,
     ]
+    assert sum(m["type"] == "calibrated" for m in data["messages"]) == 2
+    assert sum(m["type"] == "sample" for m in data["messages"]) == 1
     assert "fake-private-key" not in result.stdout and ["end"] in data["calls"]
+
+
+@pytest.mark.parametrize("clock_mode", ["transient-delay", "all-delayed", "timeout"])
+def test_javascript_clock_retries_delays_but_requires_initial_sync(tmp_path, clock_mode):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node is needed for the JavaScript transport contract check")
+    # This exercises only our local bridge: no SDK import, key or camera use.
+    prelude = (
+        "const clockMode = "
+        + json.dumps(clock_mode)
+        + r""";
+let now=1000, boot, periodic, slow=false, timerId=0;
+const messages=[], late=[];
+globalThis.performance={now:()=>now};
+globalThis.document={getElementById:()=>({})};
+globalThis.addEventListener=()=>{};
+globalThis.qt={webChannelTransport:{}};
+const nativeSetTimeout=setTimeout;
+globalThis.setTimeout=(fn,ms)=>{
+    if(clockMode==='timeout') {queueMicrotask(()=>{now+=ms;fn()});return ++timerId}
+    return nativeSetTimeout(fn,ms);
+};
+globalThis.setInterval=fn=>{periodic=fn;return 1};
+const fakeBridge={message(raw){messages.push(JSON.parse(raw))},command:{connect(){}},
+    clock(t,cb){
+        if(clockMode==='timeout') {late.push(cb);return}
+        now+=(slow || clockMode==='all-delayed')?400:1;
+        cb('100000000000');
+    }};
+globalThis.QWebChannel=function(_,cb){boot=cb({objects:{pigchrono:fakeBridge}})};
+"""
+    )
+    ending = r"""
+await boot;
+const before=messages.filter(m=>m.type==='clock_sync').length;
+let afterSlow=before, afterRecovery=before;
+if(clockMode==='transient-delay') {
+    slow=true;await periodic();
+    afterSlow=messages.filter(m=>m.type==='clock_sync').length;
+    slow=false;await periodic();
+    afterRecovery=messages.filter(m=>m.type==='clock_sync').length;
+}
+for(const callback of late) callback('100000000000');
+console.log(JSON.stringify({messages,before,afterSlow,afterRecovery}));
+"""
+    script = tmp_path / "clock-contract.mjs"
+    script.write_text(prelude + (RESOURCES / "host.js").read_text() + ending)
+    result = subprocess.run(
+        [node, str(script)], capture_output=True, text=True, check=True, timeout=10
+    )
+    data = json.loads(result.stdout)
+    types = [m["type"] for m in data["messages"]]
+    if clock_mode == "transient-delay":
+        assert data["before"] == data["afterSlow"] == 8
+        assert data["afterRecovery"] == 9
+        assert types.count("host_ready") == 1 and "error" not in types
+    else:
+        assert "host_ready" not in types and "clock_sync" not in types
+        assert types.count("error") == 1
+        assert "计时同步未完成" in data["messages"][-1]["message"]

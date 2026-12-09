@@ -90,13 +90,20 @@ class BrowserClock:
         self.probes = []
 
     def sync(self, midpoint_ms, qt_ns, rtt_ms):
-        values = float(midpoint_ms), int(qt_ns), float(rtt_ms)
-        if not all(math.isfinite(v) for v in values) or not 0 <= rtt_ms <= 100:
+        midpoint_ms, qt_ns, rtt_ms = float(midpoint_ms), int(qt_ns), float(rtt_ms)
+        if (
+            not all(math.isfinite(v) for v in (midpoint_ms, qt_ns, rtt_ms))
+            or min(midpoint_ms, qt_ns, rtt_ms) < 0
+        ):
             raise ValueError("浏览器计时同步无效。")
-        if abs(time.perf_counter_ns() - values[1]) > 5_000_000_000:
-            raise ValueError("浏览器计时同步已过期。")
-        self.probes.append((values[2], values[1] - values[0] * 1_000_000))
+        # A busy renderer/Qt event loop can delay one periodic probe. It says
+        # nothing about SDK sample validity: retain the last good mapping, and
+        # let the next probe retry. Never introduce a high-uncertainty offset.
+        if rtt_ms > 100 or abs(time.perf_counter_ns() - qt_ns) > 5_000_000_000:
+            return False
+        self.probes.append((rtt_ms, qt_ns - midpoint_ms * 1_000_000))
         self.probes = self.probes[-16:]
+        return True
 
     def convert(self, milliseconds):
         if not self.probes or not math.isfinite(milliseconds):
@@ -288,8 +295,18 @@ class WebBackend(QObject):
     def message(self, message):
         try:
             self.handle_message(message)
-        except (ValueError, TypeError, KeyError, OverflowError):
-            self.controller.fail("GazeFollower2 返回无效的采样或计时信息。")
+        except (ValueError, TypeError, KeyError, OverflowError) as error:
+            stage = {
+                "clock_sync": "计时同步",
+                "sample": "采样",
+                "ready": "初始化",
+                "calibrated": "校准结果",
+            }.get(message.get("type"), "通信")
+            # Identify the failing stage, but never echo payloads/exception text
+            # that could contain a personal project key or SDK account details.
+            self.controller.fail(
+                f"GazeFollower2 {stage}数据格式异常（{type(error).__name__}），请重新连接。"
+            )
 
     def handle_message(self, message):
         if self.closed:
@@ -317,7 +334,10 @@ class WebBackend(QObject):
             self.background()
         if kind == "ready":
             if not self.clock_mapping.probes:
-                raise ValueError("浏览器时钟未同步。")
+                self.controller.fail(
+                    "GazeFollower2 浏览器计时尚未同步，请关闭占用较高的程序后重新连接。"
+                )
+                return
             message.update(
                 backend="GazeFollower2",
                 version=SDK_VERSION,
