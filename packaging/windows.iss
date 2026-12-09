@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "0.0.4"
+  #define AppVersion "0.0.5"
 #endif
 #ifndef BundleDir
   #define BundleDir "..\build\desktop\dist\PigChrono"

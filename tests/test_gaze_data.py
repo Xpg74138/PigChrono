@@ -5,7 +5,6 @@ from pathlib import Path
 import pytest
 
 from annot_pipeline.gaze_data import (
-    CALIBRATION_POINTS,
     VALIDATION_POINTS,
     DisplayHistory,
     GazeSession,
@@ -80,7 +79,6 @@ def test_occluded_canvas_does_not_create_training_coordinates():
 
 
 def test_validation_is_held_out_and_requires_samples_at_every_target():
-    assert not set(VALIDATION_POINTS) & set(CALIBRATION_POINTS)
     samples = [
         dict(point=i, screen_norm_xy=point, valid=True)
         for i, point in enumerate(VALIDATION_POINTS)

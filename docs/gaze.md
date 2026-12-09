@@ -42,14 +42,13 @@ Windows PowerShell：
 ## 采集
 
 1. 打开帧目录，点击顶部“眼动”或按 `Ctrl+Shift+G`。
-2. 选择摄像头编号、分辨率和标注显示器，填写匿名标注者编号。默认请求 720p，可选 1080p / 480p；
+2. 选择摄像头编号、分辨率和标注显示器，填写匿名标注者编号。默认请求 480p（官方默认），可选 720p / 1080p；
    连接后显示摄像头实际返回的分辨率，不将低分辨率画面放大后冒充高清。
    如需毫米 / 视角误差，实测并填写屏幕可视区域宽、高及眼屏距离（cm）；宽高不含边框。
    三项全部留空时仅报告百分比，不假设屏幕大小或观看距离。
 3. 勾选本机采集同意项，点击“连接摄像头”；预览中检查面部和双眼。
-4. 点击“开始校准”。默认 13 点（可选 9 点），保持头部稳定，注视圆点后按空格或点击圆点开始采样。
-   每点采足稳定样本后前进；样本不足会停留，按空格重采。画面中显示头部移动、模糊等拒绝原因。
-   也可选择“自动采样”。Esc 取消。
+4. 点击“开始校准”，按空格开始。默认 13 点（可选 9 点），按官方固定顺序自动采样，
+   包括一个不进入训练的中心预备点。保持头部稳定并注视目标；Esc 取消后可整体重新校准。
 5. 点击“独立五点验证”。验证点不同于校准点，自动采样；通过后可开始记录。
    “查看验证点位”显示目标、预测中位位置、逐点样本数与误差。
 6. 点击“开始记录”并正常观看、播放、暂停和标注。默认不显示注视点，以减少反馈干扰。
@@ -64,24 +63,29 @@ Windows PowerShell：
 
 ## 质量与时间
 
-- 每点先稳定注视 1 秒；确认后延迟 0.2 秒开始采样。校准每点至少持续 2 秒并收集 36 个稳定样本；
-  验证每点至少 1.5 秒及 24 个有效样本。低帧率时延长至最多 6 秒；不足时重采，不自动跳过。
-- 同时检查闭眼、有限特征、脸部大小、眼部像素、模糊与亮度。根据连续面部关键点检查头部移动、
-  倾斜及相对校准位置的变化；校准额外要求虹膜相对眼部的位置稳定，不以“预测接近目标”判断好样本。
-  头位参考在校准时建立，验证和记录期间不会自动跟随漂移。头姿检查是二维几何代理，不是三维角度测量。
-  清晰度与亮度门限是启发式质量检查，并非适用于所有摄像头的精度保证。
-- 按校准点留一交叉验证比较原始模型坐标的仿射映射与高维特征岭回归，同时选择正则项。
-  拟合使用每点六组特征，评估使用保留点逐帧的异常特征过滤后样本，不只评价平均特征；
-  每点等权、按屏幕宽高比计算误差，接近最优（误差相差不超过 5%）时优先选择简单映射。
-  候选分数、最终映射和质量拒绝计数随会话保存；未使用独立验证点选择映射或正则项。
-  参考[官方 Web 示例](https://github.com/GanchengZhu/GazeFollower2/blob/4003e98b3a831c6cba1ae62339e40d154d1dadc6/app.js)
-  的 13 点确认与岭回归思路，继续使用本地 GazeFollower 公开模型。
+- 校准直接调用固定版本 GazeFollower Python 的 `CalibrationController`、`SVRCalibration` 和
+  `HeuristicFilter`，不修改第三方源码，不重新实现采样或回归规则。
+  [官方校准控制器](https://github.com/GanchengZhu/GazeFollower/blob/68b89c87aa4bd789158127718184cf3a6a425d33/gazefollower/calibration/CalibrationController.py)
+  决定点位、顺序、等待时间和眨眼门限：预备 1.5 秒，收集 45 帧有效样本，再等待 0.5 秒。
+  中心预备点不进入训练；13 点模式共训练 585 帧，9 点模式共训练 405 帧。
+- 拟合保留每一帧的完整特征，直接调用官方 RBF SVR 默认参数；不做自定义特征标准化、
+  点位均衡、异常值过滤、仿射/岭回归比较或交叉验证选择。
+  面部关键点滤波设置沿用 `DefaultConfig`；不再增加自定义头姿、模糊、亮度或虹膜稳定门限。
+- 预测按官方顺序调用 SVR → `convert_to_pixel` → `HeuristicFilter`。
+  同时保存未滤波的校准坐标与滤波坐标，`screen_norm_xy` 为官方滤波结果。
+  默认滤波器带历史窗口，不能将其输出视为无延迟或硬件同步的注视点。
+- Qt 仅负责全屏显示官方目标图片（70×70）和 SDK 进度，空格仅开始一次会话，
+  不逐点确认，不自行决定采样窗口和换点。校准点坐标来自 SDK；显示器像素尺寸
+  使用所选屏幕的 Qt 逻辑尺寸，预测结果只归一化一次，投影时只添加一次屏幕原点，
+  不重复乘系统缩放、不额外翻转 Y 轴。
+- 实测屏幕宽高及眼屏距离仅用于独立验证的毫米/视角报告，不改变官方默认归一化校准单位
+  （`screen_physical_size=None`）。每次校准使用独立临时模型目录，不读取其他应用或标注者的历史 SVR。
+- 独立五点验证是 PigChrono 的质量检查，不属于官方校准训练链；
+  每点至少 1.5 秒及 24 个有效样本，最多等候 6 秒，不足时可重采，不修改校准模型。
 - 独立验证有效率至少为 70%。默认中位误差不超过屏幕对角线的 3%，P95 不超过 6%；门限可配置。
 - 验证指标使用全部有效样本，每点至少 8 个；不选“最接近目标”的窗口，不用验证数据调整回归模型。
   点位图中的预测位置是中位位置，表格误差仍来自全部样本。尾部样本按采集时间等待，最多 2 秒。
   无效样本不计入位置误差，但仍计入有效率分母；验证报告显示拒绝原因，记录中保留质量标记与指标。
-  验证和记录不以虹膜稳定筛选样本，以免排除真实视线移动；原始模型坐标仍保留，不用平滑掩盖偏差。
-- 校准目标按实际绘制位置转换为所选显示器的 Qt 逻辑归一坐标，不重复乘 Windows 缩放倍数。
 - 可选物理参数将归一化偏移转换为屏面毫米误差与近似视角误差：
   `error_cm = hypot(dx_norm * width_cm, dy_norm * height_cm)`，
   `error_deg = degrees(2 * atan(error_cm / (2 * distance_cm)))`。
@@ -164,27 +168,28 @@ python scripts/build_desktop.py --deb    # Ubuntu amd64
 
 Full desktop installers bundle a private gaze runtime and public models; no Python setup
 or first-use model download is needed. Open **Gaze** (`Ctrl+Shift+G`), select a camera
-and a display, choose 720p (default), 1080p or 480p, and enter an anonymous participant ID. Explicit consent
+and a display, choose 480p (official default), 720p or 1080p, and enter an anonymous participant ID. Explicit consent
 is required before opening the camera. Complete 13-point calibration (9 optional) and independent
 five-point validation, then start recording while annotating normally.
 
-Fixate, then confirm each calibration target with Space or a click. After a one-second
-settling period and 0.2-second confirmation delay, calibration collects at least 36 stable samples
-over at least two seconds. Validation uses at least 24 samples over 1.5 seconds; both extend
-to six seconds or allow retries instead of skipping bad points. Automatic confirmation is available.
-Point-balanced calibration compares affine and feature-ridge mappings and regularization using
-individual held-calibration-target frames, never the independent validation points.
+Press Space once to start. The unmodified official Python `CalibrationController`
+owns the center warmup, fixed target order, 1.5-second preparation, 45 accepted frames
+per point and 0.5-second post-collection wait. The warmup is not used for training.
+Every frame's full feature vector goes directly into the official default RBF SVR.
+Prediction follows SVR → official pixel conversion → `HeuristicFilter`; both unfiltered
+and filtered coordinates are retained. Filtering uses history and is not latency-free.
+There is no custom head/iris/blur gate, feature selection, affine/ridge comparison or CV.
+The Qt adapter paints the official 70×70 target and SDK progress, using the selected
+monitor's logical dimensions without double DPI scaling or an additional axis flip.
+Measured physical dimensions affect validation reporting only, not calibration labels.
+Independent five-point validation is an application quality check, not SDK training;
+it uses at least 24 valid samples over 1.5 seconds per point with a six-second retry window.
 The spatial report shows target/predicted locations and per-point sample counts/errors.
 Reported validation metrics use all valid samples, not a best-target/window selection.
 Optionally enter the measured visible display width/height and eye-to-screen distance,
 all in centimeters, for planar millimeter and approximate visual-angle errors. There
 are no invented physical-size/distance defaults; leave all three blank for percentage
 metrics only. Values are stored with the report/session. Percentage gates are unchanged.
-
-Quality checks cover eye pixels, sharpness, lighting and relative head geometry. Calibration
-additionally requires stable iris geometry; validation and recording do not discard eye movements
-on that basis. Head checks are 2-D geometric proxies, not 3-D pose estimates. Invalid samples
-remain in the validity denominator, with rejection counts shown in the report.
 
 Acquisition and inference run separately, keeping only the latest camera frame without inventing
 predictions for skipped frames. The panel reports actual resolution, camera-read/inference rates
@@ -203,7 +208,7 @@ gaze is retained with explicit flags, never clamped into an image or replaced by
 Rendering timestamps approximate presentation; they are not hardware exposure/scanout timestamps.
 All alignment timestamps use the system-wide high-resolution `perf_counter_ns()` clock,
 including the GUI, calibration targets and private backend. Clock implementation and
-resolution are recorded. Protocol 4 requires the current quality-aware worker; rebuild the backend
+resolution are recorded. Protocol 5 requires the official-Python-chain worker; rebuild the backend
 after updating source. Existing recordings remain readable using their own relative timing.
 
 Sessions are stored beside frames under `<clip>__gaze/<session-id>/` as `session.json`,

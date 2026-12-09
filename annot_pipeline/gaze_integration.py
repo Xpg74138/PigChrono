@@ -25,6 +25,7 @@ from annot_pipeline.gaze_data import (
 from annot_pipeline.gaze_runtime import bundled_backend, source_python
 from annot_pipeline.gaze_ui import (
     GazeSetupDialog,
+    OfficialCalibrationDialog,
     TargetDialog,
     TraceReplayDialog,
     ValidationReportDialog,
@@ -88,7 +89,6 @@ class GazeController(QObject):
             self.dialog.threshold.valueChanged.connect(self.invalidate_validation)
             self.dialog.annotator.textEdited.connect(self.invalidate_calibration)
             self.dialog.point_count.currentIndexChanged.connect(self.invalidate_calibration)
-            self.dialog.confirmation.currentIndexChanged.connect(self.invalidate_calibration)
             self.dialog.screen_width_cm.valueChanged.connect(self.invalidate_validation)
             self.dialog.screen_height_cm.valueChanged.connect(self.invalidate_validation)
             self.dialog.eye_distance_cm.valueChanged.connect(self.invalidate_calibration)
@@ -129,7 +129,6 @@ class GazeController(QObject):
         ui.annotator.setEnabled(not busy)
         ui.threshold.setEnabled(not busy)
         ui.point_count.setEnabled(not busy)
-        ui.confirmation.setEnabled(not busy)
         for field in (ui.screen_width_cm, ui.screen_height_cm, ui.eye_distance_cm):
             field.setEnabled(not busy)
         ui.report.setEnabled(bool(self.validation and self.validation.get("points")) and not busy)
@@ -237,7 +236,7 @@ class GazeController(QObject):
             not result.get("ok")
             or not result.get("frozen")
             or result.get("camera_opened") is not False
-            or result.get("protocol") != 4
+            or result.get("protocol") != 5
             or result.get("clock") != "perf_counter_ns"
         ):
             raise RuntimeError("内置眼动后端检查结果无效。")
@@ -281,7 +280,7 @@ class GazeController(QObject):
     def message(self, message):
         kind = message["type"]
         if kind == "ready":
-            if message.get("protocol") != 4 or message.get("clock") != "perf_counter_ns":
+            if message.get("protocol") != 5 or message.get("clock") != "perf_counter_ns":
                 raise ValueError("眼动协议或计时时钟不一致，请重新构建或安装完整眼动组件。")
             self.backend = message
             self.ready = True
@@ -300,25 +299,28 @@ class GazeController(QObject):
             pixmap = QPixmap()
             pixmap.loadFromData(base64.b64decode(message["jpeg"]))
             self.dialog.preview.setPixmap(pixmap)
-        elif kind == "calibrated":
+        elif kind == "calibrated" and self.phase == "calibration":
             self.phase = None
+            if self.target_dialog:
+                self.target_dialog.accept()
+            self.target_dialog = None
             self.send("preview", enabled=True)
             self.calibrated = bool(message["ok"])
             self.backend["calibration"] = message
-            details = message.get("details", {})
-            if self.dialog and details.get("mapping"):
-                name = "原始坐标仿射" if details["mapping"] == "raw-affine" else "高维特征岭回归"
+            error = message.get("training_error_normalized")
+            if self.dialog:
                 self.dialog.metrics.setText(
-                    f"校准选择 · {name} · 校准点留一误差 "
-                    f"{details['cv_error_normalized'] * 100:.2f}%（非独立验证）"
+                    f"官方 SVR · 训练拟合误差 {error:.4f}（归一坐标，非独立验证）"
+                    if error is not None
+                    else "官方 SVR · 拟合失败"
                 )
             self.set_state(
-                "校准拟合完成 · 请进行独立验证"
+                "官方校准完成 · 请进行独立验证"
                 if self.calibrated
-                else "校准拟合失败：请重采缺失点，保持头部稳定并注视不同目标。"
+                else "官方校准失败 · 请重新开始校准"
             )
-        elif kind == "calibration_progress" and self.phase == "calibration" and self.target_dialog:
-            self.target_dialog.sample_progress(message.get("target_id"), message["accepted"])
+        elif kind == "calibration_state" and self.phase == "calibration" and self.target_dialog:
+            self.target_dialog.show_state(message)
         elif kind == "sample":
             self.sample(message)
         elif kind == "diagnostics":
@@ -365,27 +367,30 @@ class GazeController(QObject):
         self.phase = mode
         self.validation_ending = self.validation_deadline = None
         self.send("preview", enabled=False)
+        self.validation_samples, self.validation_windows = [], []
         if mode == "calibration":
             self.calibrated = False
-            self.send(
-                "begin_calibration",
-                point_count=self.dialog.point_count.currentData(),
-                screen_size=self.screen_rect[2:],
+            target = QPixmap()
+            target.loadFromData(base64.b64decode(self.backend.get("calibration_target_png", "")))
+            self.target_dialog = OfficialCalibrationDialog(
+                self.monitor, self.window, target_image=target
+            )
+            self.target_dialog.started.connect(
+                lambda: self.send(
+                    "begin_calibration",
+                    point_count=self.dialog.point_count.currentData(),
+                    screen_size=self.screen_rect[2:],
+                )
             )
         elif not self.calibrated:
             self.phase = None
+            self.send("preview", enabled=True)
             return
-        self.validation_samples, self.validation_windows = [], []
-        self.target_dialog = TargetDialog(
-            self.monitor,
-            mode,
-            self.window,
-            manual=self.dialog.confirmation.currentData(),
-            point_count=self.dialog.point_count.currentData(),
-        )
-        self.target_dialog.pointPresented.connect(self.target_presented)
-        self.target_dialog.pointClosed.connect(self.target_closed)
-        self.target_dialog.completed.connect(self.targets_completed)
+        else:
+            self.target_dialog = TargetDialog(self.monitor, "validation", self.window)
+            self.target_dialog.pointPresented.connect(self.target_presented)
+            self.target_dialog.pointClosed.connect(self.target_closed)
+            self.target_dialog.completed.connect(self.targets_completed)
         self.target_dialog.rejected.connect(self.targets_cancelled)
         self.target_dialog.showFullScreen()
         self.set_state(
@@ -395,33 +400,23 @@ class GazeController(QObject):
         )
 
     def target_presented(self, target):
-        if self.phase == "calibration":
-            self.send("target", **target)
-        else:
-            self.validation_windows = [
-                t for t in self.validation_windows if t["index"] != target["index"]
-            ]
-            self.validation_samples = [
-                s for s in self.validation_samples if s["point"] != target["index"]
-            ]
-            self.validation_windows.append(target)
+        self.validation_windows = [
+            t for t in self.validation_windows if t["index"] != target["index"]
+        ]
+        self.validation_samples = [
+            s for s in self.validation_samples if s["point"] != target["index"]
+        ]
+        self.validation_windows.append(target)
 
     def target_closed(self, closing):
-        if self.phase == "calibration":
-            self.send("target_end", **closing)
-        else:
-            for target in self.validation_windows:
-                if target.get("target_id") == closing["target_id"]:
-                    target["until_ns"] = min(target["until_ns"], closing["until_ns"])
+        for target in self.validation_windows:
+            if target.get("target_id") == closing["target_id"]:
+                target["until_ns"] = min(target["until_ns"], closing["until_ns"])
 
     def targets_completed(self):
-        if self.phase == "calibration":
-            self.set_state("正在拟合校准模型…")
-            self.send("fit")
-        else:
-            self.validation_ending = max(t["until_ns"] for t in self.validation_windows)
-            self.validation_deadline = time.perf_counter_ns() + 2_000_000_000
-            self.set_state("正在接收验证尾部样本…")
+        self.validation_ending = max(t["until_ns"] for t in self.validation_windows)
+        self.validation_deadline = time.perf_counter_ns() + 2_000_000_000
+        self.set_state("正在接收验证尾部样本…")
 
     def targets_cancelled(self):
         if self.phase == "calibration":

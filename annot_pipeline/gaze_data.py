@@ -16,14 +16,11 @@ from pathlib import Path
 from statistics import median
 
 SCHEMA = "pig-gaze/1.0"
-CALIBRATION_POINTS = [(x, y) for y in (0.1, 0.5, 0.9) for x in (0.1, 0.5, 0.9)] + [
-    (0.25, 0.25),
-    (0.75, 0.25),
-    (0.25, 0.75),
-    (0.75, 0.75),
-]
 VALIDATION_POINTS = [(0.2, 0.3), (0.7, 0.2), (0.8, 0.7), (0.3, 0.8), (0.55, 0.6)]
 QUALITY_LABELS = {
+    "uncalibrated": "尚未完成校准",
+    # Keep legacy issue names readable in existing recordings; the official SDK
+    # adapter does not run the old image/head/iris acceptance rules.
     "face_missing": "未检测到人脸",
     "landmarks_missing": "面部关键点异常",
     "tracking_or_features": "追踪失败",

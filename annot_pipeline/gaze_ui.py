@@ -35,13 +35,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from annot_pipeline.gaze_data import (
-    CALIBRATION_POINTS,
-    QUALITY_LABELS,
-    VALIDATION_POINTS,
-    digest,
-    load_trace,
-)
+from annot_pipeline.gaze_data import QUALITY_LABELS, VALIDATION_POINTS, digest, load_trace
 
 
 class GazeSetupDialog(QDialog):
@@ -74,9 +68,9 @@ class GazeSetupDialog(QDialog):
         form.addRow("摄像头编号", self.camera)
         self.resolution = QComboBox()
         for title, value in (
-            ("720p（推荐）", "1280x720"),
+            ("480p（官方默认）", "640x480"),
+            ("720p", "1280x720"),
             ("1080p", "1920x1080"),
-            ("480p", "640x480"),
         ):
             self.resolution.addItem(title, value)
         self.resolution.setToolTip("请求摄像头原生分辨率；连接后显示实际值。低帧率时可降低一级。")
@@ -113,11 +107,6 @@ class GazeSetupDialog(QDialog):
         self.point_count.addItem("13 点（推荐）", 13)
         self.point_count.addItem("9 点", 9)
         form.addRow("校准点数", self.point_count)
-        self.confirmation = QComboBox()
-        self.confirmation.addItem("空格 / 点击确认", True)
-        self.confirmation.addItem("自动采样", False)
-        self.confirmation.setToolTip("稳定注视后确认；每点采足有效样本再前进，样本不足可重采。")
-        form.addRow("校准交互", self.confirmation)
         self.threshold = QDoubleSpinBox()
         self.threshold.setRange(0.5, 10)
         self.threshold.setValue(3)
@@ -226,26 +215,113 @@ class GazeSetupDialog(QDialog):
         super().done(result)
 
 
+class OfficialCalibrationDialog(QDialog):
+    """Paint the SDK state; never select points or control its sampling clock."""
+
+    started = Signal()
+
+    def __init__(self, screen, parent=None, *, target_image=None):
+        super().__init__(parent, Qt.Window)
+        self.screen_geometry = screen.geometry()
+        self.setWindowModality(Qt.ApplicationModal)
+        self.setWindowTitle("官方校准")
+        self.setGeometry(self.screen_geometry)
+        self.winId()
+        self.windowHandle().setScreen(screen)
+        self.running = False
+        self.sdk_state = None
+        self.quality_hint = ""
+        self.target_image = target_image or QPixmap()
+
+    def center(self):
+        xy = self.sdk_state["xy"] if self.sdk_state else [0.5, 0.5]
+        screen = self.screen_geometry
+        global_point = QPointF(
+            screen.x() + round(xy[0] * screen.width()),
+            screen.y() + round(xy[1] * screen.height()),
+        )
+        return global_point - QPointF(self.mapToGlobal(self.rect().topLeft()))
+
+    def show_state(self, state):
+        self.sdk_state = state
+        self.update()
+
+    def sample_quality(self, issues):
+        self.quality_hint = "；".join(
+            QUALITY_LABELS.get(issue, issue) for issue in issues if issue != "uncalibrated"
+        )
+        self.update()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Space:
+            if not self.running:
+                self.running = True
+                self.started.emit()
+                self.update()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.fillRect(self.rect(), Qt.white)
+        painter.setPen(Qt.black)
+        if not self.running:
+            painter.drawText(self.rect(), Qt.AlignCenter, "请注视圆点\n空格开始 · Esc 取消")
+        elif self.sdk_state:
+            state = self.sdk_state
+            if not state["collecting"]:
+                painter.drawText(self.rect(), Qt.AlignCenter, "正在拟合官方校准模型…")
+            else:
+                rect = QRectF(0, 0, 70, 70)
+                rect.moveCenter(self.center())
+                if not self.target_image.isNull():
+                    painter.drawPixmap(rect.toRect(), self.target_image)
+                else:
+                    painter.setBrush(Qt.black)
+                    painter.drawEllipse(rect)
+                painter.setPen(Qt.white)
+                painter.drawText(rect, Qt.AlignCenter, str(state["progress"]))
+                painter.setPen(Qt.black)
+                name = (
+                    "中心预备"
+                    if state["index"] == 0
+                    else f"点位 {state['index']}/{state['point_count']}"
+                )
+                painter.drawText(
+                    self.rect().adjusted(20, 15, -20, -15),
+                    Qt.AlignTop | Qt.AlignHCenter,
+                    f"{name} · {state['accepted']}/{state['required']} · Esc 取消",
+                )
+        if self.quality_hint:
+            painter.drawText(
+                self.rect().adjusted(20, 15, -20, -20),
+                Qt.AlignBottom | Qt.AlignHCenter,
+                self.quality_hint,
+            )
+        painter.end()
+
+
 class TargetDialog(QDialog):
     pointPresented = Signal(dict)
     pointClosed = Signal(dict)
     completed = Signal()
 
-    def __init__(self, screen, mode, parent=None, *, manual=True, point_count=13):
+    def __init__(self, screen, mode, parent=None):
         super().__init__(parent, Qt.Window)
+        if mode != "validation":
+            raise ValueError("校准必须使用官方 SDK 点位与采样状态。")
         self.mode = mode
-        self.points = (
-            CALIBRATION_POINTS[:point_count] if mode == "calibration" else VALIDATION_POINTS
-        )
+        self.points = VALIDATION_POINTS
         self.screen_geometry = screen.geometry()
-        self.manual = manual and mode == "calibration"
         self.order = list(range(len(self.points)))
         random.SystemRandom().shuffle(self.order)
         self.index = 0
         self.presented = False
         self.finished_normally = False
         self.setWindowModality(Qt.ApplicationModal)
-        self.setWindowTitle("眼动校准" if mode == "calibration" else "独立验证")
+        self.setWindowTitle("独立验证")
         self.setGeometry(screen.geometry())
         self.winId()
         self.windowHandle().setScreen(screen)
@@ -256,8 +332,8 @@ class TargetDialog(QDialog):
         self.painted_ns = 0
         self.current_target = None
         self.accepted = 0
-        self.minimum_samples = 36 if mode == "calibration" else 24
-        self.minimum_duration_ns = 2_000_000_000 if mode == "calibration" else 1_500_000_000
+        self.minimum_samples = 24
+        self.minimum_duration_ns = 1_500_000_000
         self.quality_hint = ""
 
     def center(self):
@@ -309,8 +385,7 @@ class TargetDialog(QDialog):
         now = time.perf_counter_ns()
         if self.stage == "settling" and now - self.painted_ns >= 1_000_000_000:
             self.stage = "ready"
-            if not self.manual:
-                self.begin_sampling()
+            self.begin_sampling()
         elif self.stage == "sampling":
             elapsed = now - self.current_target["from_ns"]
             if elapsed >= self.minimum_duration_ns and self.accepted >= self.minimum_samples:
@@ -363,9 +438,7 @@ class TargetDialog(QDialog):
         painter.drawText(
             self.rect().adjusted(20, 15, -20, -15),
             Qt.AlignTop | Qt.AlignHCenter,
-            f"{'校准' if self.mode == 'calibration' else '验证'} "
-            f"{self.index + 1}/{len(self.points)}"
-            f" · {hint} · Esc 取消",
+            f"验证 {self.index + 1}/{len(self.points)} · {hint} · Esc 取消",
         )
         if self.quality_hint:
             painter.setPen(QColor("#9a3412"))
@@ -455,12 +528,8 @@ class ValidationReportDialog(QDialog):
             )
         layout.addWidget(QLabel("蓝色十字：目标 · 橙色圆点：预测中位位置 · 连线：偏移"))
         details = result.get("calibration", {}).get("details", {})
-        if details.get("mapping"):
-            mapping = "原始坐标仿射" if details["mapping"] == "raw-affine" else "高维特征岭回归"
-            method = QLabel(
-                f"校准映射 · {mapping} · 校准点留一误差 {details['cv_error_normalized'] * 100:.2f}%"
-                "（非独立验证）"
-            )
+        if details.get("mapping") == "official-python-svr":
+            method = QLabel("官方 Python SVR 校准 · HeuristicFilter · 本表为独立验证")
             method.setWordWrap(True)
             layout.addWidget(method)
         layout.addWidget(ValidationMap(result, screen_size), 1)

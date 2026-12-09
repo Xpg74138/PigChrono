@@ -4,7 +4,6 @@ import subprocess
 import sys
 import threading
 import time
-from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -88,19 +87,16 @@ def fake_backend(calibrated=False):
     backend = Backend.__new__(Backend)
     backend.lock = threading.Lock()
     backend.stopped = threading.Event()
-    backend.targets, backend.features, backend.labels, backend.point_ids = [], [], [], []
-    backend.point_count = 13
     backend.sequence = 0
     backend.preview = False
-    backend.quality = SimpleNamespace(
-        evaluate=lambda *_args, **_kwargs: dict(issues=[], metrics={}, calibration_usable=True),
-        history=[],
-        reset_reference=lambda: None,
-    )
-    backend.quality_rejected = Counter()
-    backend.calibrating = True
+    backend.processing_size = (640, 480)
+    backend.calibrating = False
     backend.calibration = SimpleNamespace(
-        has_calibrated=calibrated, predict=lambda *_: (False, [0, 0])
+        has_calibrated=calibrated,
+        predict=lambda *_: None,
+        controller=SimpleNamespace(calibrating=True),
+        add=lambda *_: None,
+        state=lambda: {"type": "calibration_state", "accepted": 0},
     )
     backend.alignment = SimpleNamespace(detect=lambda *_: None)
     backend.estimator = SimpleNamespace(
@@ -113,7 +109,9 @@ def fake_backend(calibrated=False):
             right_openness=0.5,
         )
     )
-    backend.cv2 = SimpleNamespace(COLOR_BGR2RGB=1, cvtColor=lambda *_: None)
+    backend.cv2 = SimpleNamespace(
+        COLOR_BGR2RGB=1, cvtColor=lambda *_: None, resize=lambda image, _: image
+    )
 
     def read():
         backend.stopped.set()
@@ -133,94 +131,57 @@ def fake_backend(calibrated=False):
 
 def test_backend_uses_capture_time_and_never_falls_back_to_uncalibrated_gaze():
     backend, records = fake_backend(calibrated=True)
-    now = time.perf_counter_ns()
-    backend.targets = [
-        dict(from_ns=now - 1000000000, until_ns=now + 1000000000, xy=[0.1, 0.1], index=0)
-    ]
     backend.capture()
-    assert backend.point_ids == [0] and backend.labels == [[0.1, 0.1]]
     sample = next(record for record in records if record["type"] == "sample")
     assert sample["capture_ns"] <= sample["processed_ns"]
     assert sample["screen_norm_xy"] is None and not sample["valid"]
 
 
-def test_calibration_does_not_collect_during_settling():
-    backend, _ = fake_backend()
-    now = time.perf_counter_ns()
-    backend.targets = [
-        dict(from_ns=now + 1000000000, until_ns=now + 2000000000, xy=[0.1, 0.1], index=0)
-    ]
+def test_calibration_delegates_every_frame_to_official_controller_without_own_gates():
+    backend, records = fake_backend()
+    backend.calibrating = True
+    received = []
+    backend.calibration.add = lambda gaze, face: received.append((gaze, face))
     backend.capture()
-    assert not backend.features
+    assert len(received) == 1
+    assert any(record["type"] == "calibration_state" for record in records)
 
 
-def test_face_alignment_receives_bgr_and_gaze_model_receives_rgb():
+def test_both_detectors_receive_same_rgb_frame_like_official_process_frame():
     backend, _ = fake_backend()
-    bgr, rgb = object(), object()
-
-    def read():
-        backend.stopped.set()
-        return True, bgr
-
-    backend.camera.read = read
-    backend.cv2.cvtColor = lambda image, _: rgb if image is bgr else pytest.fail("Wrong source")
-    backend.alignment.detect = lambda _, image: (
-        None if image is bgr else pytest.fail("Double RGB conversion")
+    rgb = object()
+    backend.cv2.cvtColor = lambda *_: rgb
+    backend.alignment.detect = lambda _, frame: (
+        None if frame is rgb else pytest.fail("Official SDK receives the same RGB frame")
     )
     original = backend.estimator.detect
-    backend.estimator.detect = lambda image, face: (
-        original(image, face) if image is rgb else pytest.fail("Gaze model requires RGB")
+    backend.estimator.detect = lambda frame, face: (
+        original(frame, face) if frame is rgb else pytest.fail("Wrong gaze input")
     )
     backend.capture()
 
 
-def test_retry_removes_old_point_samples_and_windows_but_keeps_other_points():
-    backend, _ = fake_backend()
-    backend.features, backend.labels, backend.point_ids = [[1], [2]], [[0, 0], [1, 1]], [0, 1]
-    backend.targets = [dict(index=0, target_id="old"), dict(index=1, target_id="keep")]
-    backend.command(dict(command="target", index=0, target_id="new", from_ns=10, until_ns=20))
-    assert backend.features == [[2]] and backend.point_ids == [1]
-    assert [target["target_id"] for target in backend.targets] == ["keep", "new"]
-
-
-@pytest.mark.parametrize("closed", [True, False])
-def test_closed_eyes_and_nonfinite_features_are_not_calibration_samples(closed):
+def test_sdk_completion_fits_automatically_without_gui_fit_or_target_commands():
     backend, records = fake_backend()
-    gaze = backend.estimator.detect(None, None)
-    if closed:
-        gaze.left_openness = 0
-    else:
-        gaze.features = [float("nan"), 1]
-    backend.estimator.detect = lambda *_: gaze
-    now = time.perf_counter_ns()
-    backend.targets = [
-        dict(from_ns=now - 1000000000, until_ns=now + 1000000000, xy=[0.1, 0.1], index=0)
-    ]
+    backend.calibrating = True
+    backend.calibration.controller.calibrating = False
+    backend.calibration.fit = lambda: {"type": "calibrated", "ok": True}
     backend.capture()
-    assert not backend.features
-    sample = next(record for record in records if record["type"] == "sample")
-    assert not sample["valid"] and sample["quality_issues"]
+    assert not backend.calibrating
+    assert {"type": "calibrated", "ok": True} in records
 
 
-def test_fit_rejects_under_sampled_calibration():
-    backend, records = fake_backend()
-    backend.command({"command": "fit"})
-    assert records == [{"type": "calibrated", "ok": False, "point_counts": [0] * 13}]
-
-
-def test_quality_rejections_are_explained_and_never_enter_calibration():
-    backend, records = fake_backend()
-    backend.quality.evaluate = lambda *_args, **_kwargs: dict(
-        issues=["head_changed"], metrics={"eye_sharpness": 25}, calibration_usable=False
+def test_backend_uses_sdk_filtered_coordinates_and_preserves_unfiltered_coordinates():
+    backend, records = fake_backend(calibrated=True)
+    backend.calibration.predict = lambda *_: dict(
+        screen_norm_xy=[0.2, 0.3],
+        calibrated_screen_logical_xy=[400, 500],
+        filtered_screen_logical_xy=[380, 490],
     )
-    now = time.perf_counter_ns()
-    backend.targets = [dict(from_ns=now - 10**9, until_ns=now + 10**9, xy=[0.2, 0.3], index=0)]
     backend.capture()
     sample = next(record for record in records if record["type"] == "sample")
-    assert not backend.features and not sample["valid"]
-    assert sample["quality_issues"] == ["head_changed"]
-    assert sample["quality_metrics"]["eye_sharpness"] == 25
-    assert backend.quality_rejected == {"head_changed": 1}
+    assert sample["valid"] and sample["screen_norm_xy"] == [0.2, 0.3]
+    assert sample["calibrated_screen_logical_xy"] == [400, 500]
 
 
 def test_camera_reports_actual_resolution_instead_of_assuming_requested_size(monkeypatch):
@@ -246,13 +207,20 @@ def test_camera_reports_actual_resolution_instead_of_assuming_requested_size(mon
     monkeypatch.setattr(
         gaze_worker.threading, "Thread", lambda **_: SimpleNamespace(start=lambda: None)
     )
+    from annot_pipeline import gaze_sdk
+
+    monkeypatch.setattr(
+        gaze_sdk,
+        "OfficialCalibration",
+        lambda: SimpleNamespace(config=SimpleNamespace(cali_target_img=__file__)),
+    )
     records = []
     Backend(0, records.append, resolution="1920x1080")
     ready = records[-1]
     assert [settings[1], settings[2]] == [1920, 1080]
     assert ready["camera_resolution_requested"] == [1920, 1080]
     assert [ready["camera_width"], ready["camera_height"]] == [640, 480]
-    assert ready["protocol"] == 4
+    assert ready["protocol"] == 5
 
 
 def test_latest_frame_discards_backlog_and_keeps_original_capture_timestamp():

@@ -3,14 +3,19 @@ import sys
 import time
 
 import pytest
-from PySide6.QtCore import QPoint, QProcess, Qt
+from PySide6.QtCore import QPoint, QProcess, Qt, QTimer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QScrollArea
 from test_workbench import app as app
 from test_workbench import window as window
 
 from annot_pipeline.gaze_data import VALIDATION_POINTS, digest, validation_result
-from annot_pipeline.gaze_ui import TargetDialog, TraceReplayDialog, ValidationReportDialog
+from annot_pipeline.gaze_ui import (
+    OfficialCalibrationDialog,
+    TargetDialog,
+    TraceReplayDialog,
+    ValidationReportDialog,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -168,49 +173,53 @@ def test_calibration_escape_cancels_without_annotation_shortcuts(window, app):
     gaze.start_targets("calibration")
     app.processEvents()
     dialog = gaze.target_dialog
-    assert isinstance(dialog, TargetDialog) and dialog.timer.isActive()
+    assert isinstance(dialog, OfficialCalibrationDialog) and not dialog.running
     QTest.keyClick(dialog, Qt.Key_Space)
     assert not window.play_timer.isActive()
     QTest.keyClick(dialog, Qt.Key_Escape)
     app.processEvents()
-    assert gaze.phase is None and not dialog.timer.isActive()
+    assert gaze.phase is None and not dialog.isVisible()
     assert not window.paths()["annotations"].exists()
 
 
-def test_manual_target_waits_for_confirmation_and_real_sample_count(window, app):
+def test_calibration_ui_only_displays_sdk_states_and_space_starts_once(window, app):
     gaze = prepare(window)
+    commands = []
+    gaze.send = lambda command, **fields: commands.append((command, fields))
     gaze.start_targets("calibration")
     app.processEvents()
     dialog = gaze.target_dialog
-    assert len(dialog.points) == 13 and dialog.manual
-    assert dialog.current_target is None
-    dialog.painted_ns = time.perf_counter_ns() - 1_100_000_000
-    dialog.tick()
-    assert dialog.stage == "ready" and dialog.current_target is None
+    assert not dialog.running
+    assert not any(command == "begin_calibration" for command, _ in commands)
     QTest.keyClick(dialog, Qt.Key_Space)
-    target = dict(dialog.current_target)
-    assert target["from_ns"] > time.perf_counter_ns()
-    position = dialog.mapToGlobal(dialog.center().toPoint())
-    rect = gaze.monitor.geometry()
-    assert target["xy"] == [
-        (position.x() - rect.x()) / rect.width(),
-        (position.y() - rect.y()) / rect.height(),
-    ]
-    dialog.current_target["from_ns"] = time.perf_counter_ns() - 2_000_000_000
-    dialog.sample_progress(target["target_id"], 8)
-    dialog.tick()
-    assert dialog.index == 0
-    dialog.sample_progress("stale-target", 100)
-    assert dialog.accepted == 8
-    dialog.sample_progress(target["target_id"], 36)
-    dialog.tick()
-    assert dialog.index == 1 and dialog.current_target is None
-    dialog.reject()
+    QTest.keyClick(dialog, Qt.Key_Space)
+    assert [command for command, _ in commands].count("begin_calibration") == 1
+    state = dict(
+        type="calibration_state",
+        xy=[0.2, 0.8],
+        index=2,
+        point_count=13,
+        accepted=20,
+        required=45,
+        progress=44,
+        collecting=True,
+    )
+    gaze.message(state)
+    app.processEvents()
+    assert dialog.sdk_state == state
+    assert not dialog.findChildren(QTimer)
+    QTest.keyClick(dialog, Qt.Key_Space)
+    assert dialog.sdk_state == state  # GUI cannot advance the SDK's points.
+    gaze.message(dict(type="calibrated", ok=True, training_error_normalized=0.02))
+    assert gaze.calibrated and gaze.phase is None and not dialog.isVisible()
+    assert "官方 SVR" in gaze.dialog.metrics.text()
+    assert not any(command in ("target", "target_end", "fit") for command, _ in commands)
 
 
-def test_quality_warnings_are_visible_in_setup_and_target_without_hiding_controls(window, app):
+def test_tracking_warnings_visible_without_custom_sampling_rules(window, app):
     gaze = prepare(window)
-    assert gaze.dialog.resolution.currentData() == "1280x720"
+    assert gaze.dialog.resolution.currentData() == "640x480"
+    assert not hasattr(gaze.dialog, "confirmation")
     gaze.start_targets("calibration")
     app.processEvents()
     gaze.sample(
@@ -219,12 +228,11 @@ def test_quality_warnings_are_visible_in_setup_and_target_without_hiding_control
             capture_ns=time.perf_counter_ns(),
             valid=False,
             screen_norm_xy=None,
-            quality_issues=["head_changed", "image_blurred"],
+            quality_issues=["tracking_or_features"],
         )
     )
-    assert "头位偏离" in gaze.dialog.quality.text()
-    assert "头位偏离" in gaze.target_dialog.quality_hint
-    assert gaze.target_dialog.minimum_samples == 36
+    assert "追踪失败" in gaze.dialog.quality.text()
+    assert "追踪失败" in gaze.target_dialog.quality_hint
     gaze.target_dialog.reject()
 
 
@@ -270,27 +278,29 @@ def test_small_setup_keeps_action_buttons_visible_and_settings_scrollable(window
     assert scroll.verticalScrollBar().value() > 0
 
 
-def test_sampling_timeout_retries_same_point_instead_of_fitting_bad_data(window, app):
-    gaze = prepare(window)
-    gaze.start_targets("calibration")
+def test_official_target_matches_sdk_monitor_coordinates_despite_window_offsets(window, app):
+    dialog = OfficialCalibrationDialog(window.screen(), window)
+    rect = window.screen().geometry()
+    dialog.setGeometry(rect.x() + 50, rect.y() + 50, rect.width() // 2, rect.height() // 2)
+    dialog.show()
+    dialog.show_state(dict(xy=[0.7, 0.3]))
     app.processEvents()
-    dialog = gaze.target_dialog
-    dialog.stage = "ready"
-    dialog.begin_sampling()
-    token = dialog.current_target["target_id"]
-    dialog.current_target["until_ns"] = time.perf_counter_ns() - 1
-    dialog.sample_progress(token, 3)
-    dialog.tick()
-    assert dialog.stage == "retry" and dialog.index == 0
-    QTest.keyClick(dialog, Qt.Key_Space)
-    app.processEvents()
-    assert dialog.stage == "settling" and dialog.index == 0
-    assert dialog.current_target is None
+    actual = dialog.mapToGlobal(dialog.center().toPoint())
+    assert actual.x() == rect.x() + round(0.7 * rect.width())
+    assert actual.y() == rect.y() + round(0.3 * rect.height())
     dialog.reject()
 
 
+def test_late_calibration_result_after_cancel_is_ignored(window, app):
+    gaze = prepare(window)
+    gaze.start_targets("calibration")
+    gaze.target_dialog.reject()
+    gaze.message(dict(type="calibrated", ok=True))
+    assert gaze.phase is None and not gaze.calibrated
+
+
 def test_target_uses_actual_global_logical_geometry_not_assumed_fullscreen(window, app):
-    dialog = TargetDialog(window.screen(), "calibration", window)
+    dialog = TargetDialog(window.screen(), "validation", window)
     rect = window.screen().geometry()
     dialog.setGeometry(rect.x() + 50, rect.y() + 50, rect.width() // 2, rect.height() // 2)
     dialog.show()
@@ -445,7 +455,13 @@ def test_process_protocol_error_does_not_break_manual_annotation(window):
 
 @pytest.mark.parametrize(
     "protocol,clock",
-    [(1, "monotonic_ns"), (2, "perf_counter_ns"), (3, "perf_counter_ns"), (4, None)],
+    [
+        (1, "monotonic_ns"),
+        (2, "perf_counter_ns"),
+        (3, "perf_counter_ns"),
+        (4, "perf_counter_ns"),
+        (5, None),
+    ],
 )
 def test_main_rejects_old_or_mismatched_clock_domain(window, protocol, clock):
     with pytest.raises(ValueError, match="计时时钟"):
@@ -457,12 +473,13 @@ def test_external_process_handshake_and_shutdown_without_camera(window, app, tmp
     worker = tmp_path / "fake_worker.py"
     worker.write_text(
         "import json,sys\n"
-        "print(json.dumps({'type':'ready','protocol':4,'clock':'perf_counter_ns',"
+        "print(json.dumps({'type':'ready','protocol':5,'clock':'perf_counter_ns',"
         "'backend':'test'}), flush=True)\n"
         "for line in sys.stdin:\n"
         "    command=json.loads(line)['command']\n"
         "    if command == 'stop': break\n"
-        "    if command == 'fit': print(json.dumps({'type':'calibrated','ok':True}), flush=True)\n",
+        "    if command == 'begin_calibration':\n"
+        "        print(json.dumps({'type':'calibrated','ok':True}), flush=True)\n",
         encoding="utf-8",
     )
     gaze = window.gaze
@@ -476,7 +493,8 @@ def test_external_process_handshake_and_shutdown_without_camera(window, app, tmp
         if gaze.ready:
             break
     assert gaze.ready and gaze.process is not None
-    gaze.send("fit")
+    gaze.phase = "calibration"
+    gaze.send("begin_calibration")
     for _ in range(100):
         QTest.qWait(10)
         if gaze.calibrated:
@@ -515,7 +533,7 @@ def test_bundled_runtime_hides_python_and_ignores_stale_settings(window, monkeyp
     monkeypatch.setattr(QProcess, "start", lambda self, *args: launches.append(args))
     program.write_text("placeholder")
     gaze.connect_camera()
-    assert launches == [(str(program), ["--camera", "0", "--resolution", "1280x720"])]
+    assert launches == [(str(program), ["--camera", "0", "--resolution", "640x480"])]
     environment = gaze.process.processEnvironment()
     assert environment.value("PYINSTALLER_RESET_ENVIRONMENT") == "1"
     assert not environment.contains("PYTHONHOME") and not environment.contains("PYTHONPATH")
@@ -541,7 +559,7 @@ def test_installation_probe_uses_same_private_process_environment(window, monkey
         "ok": True,
         "frozen": True,
         "camera_opened": False,
-        "protocol": 4,
+        "protocol": 5,
         "clock": "perf_counter_ns",
     }
     calls = []

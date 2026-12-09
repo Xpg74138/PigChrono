@@ -17,10 +17,9 @@ import sys
 import threading
 import time
 import traceback
-from collections import Counter
 from pathlib import Path
 
-PROTOCOL = 4
+PROTOCOL = 5
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -60,6 +59,7 @@ def load_models():
     import gazefollower
     from gazefollower.face_alignment import MediaPipeFaceAlignment
     from gazefollower.gaze_estimator import MGazeNetGazeEstimator
+    from gazefollower.misc import DefaultConfig
 
     weights = Path(gazefollower.__file__).resolve().parent / "res/model_weights"
     for filename in ("face_landmarker.task", "base.mnn"):
@@ -67,7 +67,13 @@ def load_models():
             raise RuntimeError(f"眼动模型文件缺失：{filename}；请重新安装完整软件包。")
     # Always pass a local model. Never let the SDK fall back to downloading into
     # a read-only install directory or silently switching landmark algorithms.
-    alignment = MediaPipeFaceAlignment(model_path=str(weights / "face_landmarker.task"))
+    config = DefaultConfig()
+    alignment = MediaPipeFaceAlignment(
+        model_path=str(weights / "face_landmarker.task"),
+        enable_filter=config.enable_face_filter,
+        filter_min_cutoff=config.filter_min_cutoff,
+        filter_beta=config.filter_beta,
+    )
     try:
         if not alignment.use_tasks_api:
             raise RuntimeError("内置人脸模型无法加载。")
@@ -83,8 +89,7 @@ def self_test():
     import gazefollower
     import numpy as np
 
-    from annot_pipeline.gaze_calibration import RidgeCalibration
-    from annot_pipeline.gaze_quality import GazeQuality
+    from annot_pipeline.gaze_sdk import ALGORITHM, SDK_REVISION, OfficialCalibration
 
     alignment, estimator = load_models()
     try:
@@ -93,25 +98,29 @@ def self_test():
         if image is None:
             raise RuntimeError("缺少眼动后端检查图片。")
         rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-        gaze = estimator.detect(rgb, alignment.detect(time.time_ns(), image))
+        gaze = estimator.detect(rgb, alignment.detect(time.time_ns(), rgb))
         if not gaze.status or gaze.features is None:
             raise RuntimeError("眼动模型检查未能完成示例图片推理。")
-        quality = GazeQuality()
-        demo_face = alignment.detect(time.time_ns(), image)
-        for index in range(7):
-            demo_quality = quality.evaluate(
-                image, demo_face, index * 100_000_000, establish_reference=True
-            )
-        calibration = RidgeCalibration()
-        labels = np.repeat(
-            np.asarray([(x, y) for y in (0.1, 0.5, 0.9) for x in (0.1, 0.5, 0.9)]), 24, axis=0
-        )
-        features = np.tile(gaze.features, (len(labels), 1))
-        features[:, :2] += labels
-        ok, _, _ = calibration.calibrate(features, labels, np.repeat(np.arange(9), 24))
-        calibration.release()
-        if not ok:
-            raise RuntimeError("眼动校准组件检查失败。")
+        calibration = OfficialCalibration()
+        try:
+            calibration.begin(13, [1920, 1080])
+            controller = calibration.controller
+            targets = controller.normalized_point[np.array(controller._thirteen_cali_idx[1:]) - 1]
+            # Synthetic inputs exercise the bundled SVR/conversion/filter only;
+            # they are not evidence of camera calibration accuracy.
+            for index, target in enumerate(targets):
+                features = np.tile(gaze.features, (45, 1))
+                features[:, :2] += target
+                controller.feature_vectors[index] = list(features)
+                controller.label_vectors[index] = [list(target)] * 45
+                controller.feature_ids[index] = [[index]] * 45
+            controller.calibrating = False
+            if not calibration.fit()["ok"]:
+                raise RuntimeError("官方 SVR 校准组件检查失败。")
+            if not finite_pair(calibration.predict(gaze)["screen_norm_xy"]):
+                raise RuntimeError("官方坐标转换 / 滤波组件检查失败。")
+        finally:
+            calibration.release()
         with open(estimator.model_path, "rb") as stream:
             model_hash = hashlib.file_digest(stream, "sha256").hexdigest()
         return {
@@ -124,9 +133,9 @@ def self_test():
             "version": importlib.metadata.version("gazefollower"),
             "model_sha256": model_hash,
             "frozen": bool(getattr(sys, "frozen", False)),
-            "calibration_algorithm": "frame-validated-point-balanced-ridge",
-            "quality_control": "image-landmark-relative-head-v1",
-            "demo_quality": demo_quality,
+            "calibration_algorithm": ALGORITHM,
+            "sdk_revision": SDK_REVISION,
+            "gaze_filter": "HeuristicFilter",
         }
     finally:
         alignment.release()
@@ -224,37 +233,29 @@ class CaptureDiagnostics:
 
 
 class Backend:
-    def __init__(self, camera_id, emit, resolution="1280x720"):
+    def __init__(self, camera_id, emit, resolution="640x480"):
         import cv2
-        import numpy as np
 
-        from annot_pipeline.gaze_calibration import RidgeCalibration
-        from annot_pipeline.gaze_quality import GazeQuality
+        from annot_pipeline.gaze_sdk import ALGORITHM, SDK_REVISION, OfficialCalibration
 
-        self.cv2, self.np, self.emit = cv2, np, emit
-        self.calibration = RidgeCalibration()
-        self.quality = GazeQuality()
-        self.quality_rejected = Counter()
-        self.screen_size = (1, 1)
+        self.cv2, self.emit = cv2, emit
+        self.calibration = OfficialCalibration()
         self.alignment, self.estimator = load_models()
         self.camera = cv2.VideoCapture(camera_id)
         if not self.camera.isOpened():
             self.camera.release()
             self.alignment.release()
             self.estimator.release()
+            self.calibration.release()
             raise RuntimeError("无法打开摄像头；请检查设备编号、权限和其他占用程序。")
         width, height = map(int, resolution.split("x"))
+        self.processing_size = (width, height)
         self.camera.set(cv2.CAP_PROP_FRAME_WIDTH, width)
         self.camera.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
         self.camera.set(cv2.CAP_PROP_FPS, 30)
         self.camera.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         self.lock = threading.Lock()
         self.stopped = threading.Event()
-        self.targets = []
-        self.point_count = 13
-        self.features = []
-        self.labels = []
-        self.point_ids = []
         self.calibrating = False
         self.sequence = 0
         self.preview = True
@@ -279,8 +280,12 @@ class Backend:
                 "camera_height": self.camera.get(cv2.CAP_PROP_FRAME_HEIGHT),
                 "camera_fps_requested": 30,
                 "camera_resolution_requested": [width, height],
-                "calibration_algorithm": "frame-validated-point-balanced-ridge",
-                "quality_control": "image-landmark-relative-head-v1",
+                "calibration_algorithm": ALGORITHM,
+                "sdk_revision": SDK_REVISION,
+                "gaze_filter": "HeuristicFilter",
+                "calibration_target_png": base64.b64encode(
+                    Path(self.calibration.config.cali_target_img).read_bytes()
+                ).decode("ascii"),
             }
         )
 
@@ -288,58 +293,13 @@ class Backend:
         command = message.get("command")
         if command == "begin_calibration":
             with self.lock:
-                self.point_count = int(message.get("point_count", 13))
-                if self.point_count not in (9, 13):
-                    raise ValueError("不支持的校准点数。")
-                self.calibration.has_calibrated = False
-                self.quality.reset_reference()
-                self.quality_rejected.clear()
-                self.screen_size = message.get("screen_size", (1, 1))
-                self.targets, self.features, self.labels, self.point_ids = [], [], [], []
+                self.calibration.begin(int(message.get("point_count", 13)), message["screen_size"])
                 self.calibrating = True
-        elif command == "target":
-            with self.lock:
-                # A retry replaces this point's old samples, never duplicates them.
-                index = message["index"]
-                keep = [i for i, point in enumerate(self.point_ids) if point != index]
-                self.features = [self.features[i] for i in keep]
-                self.labels = [self.labels[i] for i in keep]
-                self.point_ids = [self.point_ids[i] for i in keep]
-                self.targets = [target for target in self.targets if target["index"] != index]
-                self.targets.append(message)
-        elif command == "target_end":
-            with self.lock:
-                for target in self.targets:
-                    if target.get("target_id") == message.get("target_id"):
-                        target["until_ns"] = min(target["until_ns"], message["until_ns"])
+                self.emit(self.calibration.state())
         elif command == "abort_calibration":
             with self.lock:
                 self.calibrating = False
-                self.calibration.has_calibrated = False
-        elif command == "fit":
-            with self.lock:
-                self.calibrating = False
-                counts = [self.point_ids.count(i) for i in range(self.point_count)]
-                if min(counts) < 36:
-                    self.emit({"type": "calibrated", "ok": False, "point_counts": counts})
-                    return
-                ok, error, _ = self.calibration.calibrate(
-                    self.np.asarray(self.features),
-                    self.np.asarray(self.labels),
-                    self.np.asarray(self.point_ids),
-                    screen_size=self.screen_size,
-                )
-                self.emit(
-                    {
-                        "type": "calibrated",
-                        "ok": bool(ok),
-                        "point_counts": counts,
-                        "fit_error_normalized": float(error) if math.isfinite(error) else None,
-                        "details": self.calibration.details,
-                        "quality_rejected_counts": dict(self.quality_rejected),
-                        "targets": [{"index": t["index"], "xy": t["xy"]} for t in self.targets],
-                    }
-                )
+                self.calibration.abort()
         elif command == "preview":
             self.preview = bool(message.get("enabled"))
         elif command == "stop":
@@ -356,70 +316,31 @@ class Backend:
                 bgr, captured, captured_utc, camera_sequence = latest
                 inference_started = time.perf_counter_ns()
                 rgb = self.cv2.cvtColor(bgr, self.cv2.COLOR_BGR2RGB)
-                # Alignment converts BGR to RGB internally; gaze inference wants RGB.
-                face = self.alignment.detect(captured_utc, bgr)
+                rgb = self.cv2.resize(rgb, self.processing_size)
+                # Match GazeFollower.WebCamCamera -> process_frame: both SDK
+                # detectors receive the SAME RGB frame. No extra color/mirror fix.
+                face = self.alignment.detect(captured_utc, rgb)
                 gaze = self.estimator.detect(rgb, face)
+                raw = finite_pair(gaze.raw_gaze_coordinates)
+                coordinates = {}
                 quality_issues = []
-                features = gaze.features
-                usable = bool(
-                    gaze.status
-                    and features is not None
-                    and len(features) > 0
-                    and all(math.isfinite(float(v)) for v in features)
-                )
+                usable = bool(gaze.status and gaze.features is not None)
+                with self.lock:
+                    if self.calibrating:
+                        self.calibration.add(gaze, face)
+                        self.emit(self.calibration.state())
+                        if not self.calibration.controller.calibrating:
+                            self.calibrating = False
+                            self.emit(self.calibration.fit())
+                    elif usable and self.calibration.has_calibrated:
+                        coordinates = self.calibration.predict(gaze) or {}
+                calibrated = finite_pair(coordinates.get("screen_norm_xy"))
+                # IO validity is not a new calibration gate. Official sampling
+                # (including its eye-openness threshold) is entirely in the SDK.
                 if not usable:
                     quality_issues.append("tracking_or_features")
-                for eye in ("left", "right"):
-                    rect = getattr(face, eye + "_rect", None)
-                    area = float(getattr(gaze, eye + "_openness", 0))
-                    if (
-                        not math.isfinite(area)
-                        or area <= 0
-                        or (rect is not None and area / max(1, rect[2] * rect[3]) < 0.015)
-                    ):
-                        quality_issues.append("blink_or_closed_eye")
-                        usable = False
-                        break
-                raw = finite_pair(gaze.raw_gaze_coordinates)
-                calibrated = None
-                with self.lock:
-                    assessment = self.quality.evaluate(
-                        bgr, face, captured, establish_reference=self.calibrating and usable
-                    )
-                    if not usable:
-                        self.quality.history.clear()
-                    quality_issues.extend(assessment["issues"])
-                    if self.calibrating and not assessment["calibration_usable"]:
-                        if not assessment["issues"] and usable:
-                            quality_issues.append("fixation_unstable")
-                    usable = usable and not quality_issues
-                    if self.calibrating:
-                        self.quality_rejected.update(quality_issues)
-                    if usable:
-                        if self.calibrating:
-                            target = next(
-                                (
-                                    t
-                                    for t in reversed(self.targets)
-                                    if t["from_ns"] <= captured < t["until_ns"]
-                                ),
-                                None,
-                            )
-                            if target:
-                                self.features.append(gaze.features.copy())
-                                self.labels.append(target["xy"])
-                                self.point_ids.append(target["index"])
-                                self.emit(
-                                    dict(
-                                        type="calibration_progress",
-                                        index=target["index"],
-                                        target_id=target.get("target_id"),
-                                        accepted=self.point_ids.count(target["index"]),
-                                    )
-                                )
-                        if self.calibration.has_calibrated:
-                            ok, coordinates = self.calibration.predict(gaze.features, raw)
-                            calibrated = finite_pair(coordinates) if ok else None
+                elif calibrated is None:
+                    quality_issues.append("uncalibrated")
                 self.sequence += 1
                 processed = time.perf_counter_ns()
                 self.emit(
@@ -432,10 +353,10 @@ class Backend:
                         "inference_started_ns": inference_started,
                         "processed_ns": processed,
                         "raw_model_xy": raw,
+                        **coordinates,
                         "screen_norm_xy": calibrated,
                         "valid": bool(usable and calibrated is not None),
                         "quality_issues": quality_issues,
-                        "quality_metrics": assessment["metrics"],
                         "tracking_state": gaze.tracking_state.name,
                         "left_openness": finite_number(gaze.left_openness),
                         "right_openness": finite_number(gaze.right_openness),
@@ -479,7 +400,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--camera", type=int, default=0)
     parser.add_argument(
-        "--resolution", choices=("640x480", "1280x720", "1920x1080"), default="1280x720"
+        "--resolution", choices=("640x480", "1280x720", "1920x1080"), default="640x480"
     )
     parser.add_argument("--self-test", action="store_true", help="Check models without a camera")
     args = parser.parse_args()
