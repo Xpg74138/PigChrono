@@ -160,6 +160,11 @@ class LocalPageServer(QTcpServer):
         header = (
             f"HTTP/1.1 {status}\r\nContent-Type: {mime}; charset=utf-8\r\n"
             f"Content-Length: {len(body)}\r\nCache-Control: no-store\r\n"
+            # Required for SharedArrayBuffer / the official SDK's WASM threads.
+            # credentialless permits public CDN scripts without relaxing CORS
+            # for API fetches or disabling the Chromium sandbox.
+            "Cross-Origin-Opener-Policy: same-origin\r\n"
+            "Cross-Origin-Embedder-Policy: credentialless\r\n"
             "X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
         )
         socket.write(header.encode() + body)

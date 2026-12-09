@@ -12,6 +12,36 @@ import math
 from annot_pipeline.gaze_data import xy
 
 
+def d3_summary(points):
+    """Official demo's mean-ACC rating, separate from the recording quality gate."""
+    metrics = [point["d3"] for point in points if point.get("d3")]
+    if not metrics:
+        return None
+    accuracy = sum(point["accuracy_degrees"] for point in metrics) / len(metrics)
+    precision = sum(point["rms_degrees"] for point in metrics) / len(metrics)
+    complete = len(metrics) == len(points)
+    grade = (
+        "点位不完整"
+        if not complete
+        else "优秀"
+        if accuracy < 1.3
+        else "良好"
+        if accuracy < 2.0
+        else "一般"
+        if accuracy < 3.0
+        else "建议重校准"
+    )
+    return dict(
+        mean_accuracy_degrees=accuracy,
+        mean_rms_degrees=precision,
+        grade=grade,
+        complete=complete,
+        point_count=len(points),
+        measured_points=len(metrics),
+        sample_filter="sdk-valid",
+    )
+
+
 def d3_metrics(samples, target, geometry, screen_size, window_size=25):
     points = [p for s in samples if s.get("valid") and (p := xy(s.get("screen_norm_xy")))]
     if not points:

@@ -223,6 +223,77 @@ def test_websdk_parameters_invalidate_previous_validation(window):
     assert not hasattr(gaze.dialog, "python") and not hasattr(gaze.dialog, "resolution")
 
 
+def test_screenshot_preset_restores_parameters_without_overwriting_screen_or_key(window):
+    gaze = prepare(window)
+    ui = gaze.dialog
+    ui.project_key.setText("test-private-key")
+    ui.screen_width_cm.setValue(48)
+    ui.screen_height_cm.setValue(27)
+    ui.eye_distance_cm.setValue(55)
+    ui.point_count.setCurrentIndex(ui.point_count.findData(9))
+    ui.method.setCurrentIndex(ui.method.findData("click"))
+    ui.penalty.setValue(15)
+    ui.beta.setValue(0.01)
+    ui.restore_official_settings()
+    assert ui.calibration_settings() == dict(
+        mode="13-point",
+        order="random",
+        method="auto",
+        penalty=30,
+        latency=78,
+        smoothing=True,
+        beta=0.005,
+    )
+    assert ui.project_key.text() == "test-private-key"
+    assert ui.physical_geometry() == dict(width_cm=48, height_cm=27, distance_cm=55)
+    assert not gaze.calibrated and gaze.validation is None
+    gaze.phase = "calibration"
+    gaze.update_controls()
+    assert not ui.official_preset.isEnabled() and not ui.click_preset.isEnabled()
+
+
+def test_validation_uses_demo_timing_and_never_waits_for_minimum_sample_count(window, monkeypatch):
+    dialog = TargetDialog(window.screen(), "validation", window, points=[(0.2, 0.2), (0.8, 0.8)])
+    now = 10_000_000_000
+    monkeypatch.setattr(time, "perf_counter_ns", lambda: now)
+    dialog.presented, dialog.painted_ns = True, now
+    now += 499_000_000
+    dialog.tick()
+    assert dialog.stage == "settling"
+    now += 1_000_000
+    dialog.tick()
+    assert dialog.stage == "sampling"
+    assert dialog.current_target["from_ns"] == now
+    assert dialog.current_target["until_ns"] == now + 1_500_000_000
+    now += 1_500_000_000
+    dialog.tick()
+    assert dialog.stage == "transition" and dialog.accepted == 0
+    now += 150_000_000
+    dialog.tick()
+    assert dialog.index == 1 and dialog.stage == "settling"
+    dialog.reject()
+
+
+def test_setup_shows_inference_backend_and_calibration_progress(window):
+    gaze = prepare(window)
+    gaze.message(
+        dict(
+            type="diagnostics",
+            face_detected=True,
+            inference_fps=5.5,
+            inference_ms=180,
+            execution_provider="wasm-cpu-3threads-worker",
+        )
+    )
+    text = gaze.dialog.camera_metrics.text()
+    assert "5.5 Hz" in text and "3线程" in text and "点击采样" in text
+    gaze.phase = "calibration"
+    gaze.message(
+        dict(type="calibration_progress", point_index=2, point_count=13, progress_percent=45)
+    )
+    assert "3/13" in gaze.state and "45%" in gaze.state
+
+
 def test_tracking_warnings_visible_in_setup(window):
     gaze = prepare(window)
     gaze.sample(

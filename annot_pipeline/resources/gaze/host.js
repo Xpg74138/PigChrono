@@ -3,6 +3,10 @@ const SDK_URL = 'https://cdn.jsdelivr.net/npm/@gazefollower/web@2.4.0/dist/gazef
 let bridge, sdk, sequence = 0, calibrating = false, stopped = false, activeKey = '', lastDiagnostics = 0;
 let clockProbeRunning = false;
 let calibrationSettings = null;
+let calibrationPoint = null, pointStartedMs = 0, lastProgressMs = 0;
+let performanceInfo = {inference_fps: null, inference_ms: null, execution_provider: 'unknown'};
+const providers = new Set(['webgpu', 'webgpu-worker', 'wasm-worker', 'wasm-cpu-3threads',
+    'wasm-cpu-1thread', 'wasm-cpu-3threads-worker', 'wasm-cpu-1thread-worker']);
 const status = document.getElementById('status');
 const send = (message) => bridge.message(JSON.stringify(message));
 const fail = (error) => {
@@ -45,6 +49,32 @@ function calibrationFinished() {
         algorithm: 'GazeFollower2-MultivariateRidge', settings: calibrationSettings,
         viewport_size: [innerWidth, innerHeight], penalty_applied: sdk.getCalibrationPenalty()});
     calibrationSettings = null;
+    calibrationPoint = null;
+}
+function calibrationProgress(point, force = false) {
+    if (stopped || !calibrating) return;
+    const now = performance.now();
+    const index = Number.isInteger(point.index) ? point.index : calibrationPoint?.point_index ?? 0;
+    const changed = !calibrationPoint || calibrationPoint.point_index !== index;
+    if (changed) pointStartedMs = now;
+    const total = Number.isInteger(point.total) && point.total > 0 ? point.total : parseInt(calibrationSettings.mode);
+    let percent = changed ? 0 : calibrationPoint.progress_percent;
+    if (Number.isFinite(point.collected) && point.target > 0) percent = point.collected / point.target * 100;
+    else if (Number.isFinite(point.progress)) percent = point.progress;
+    calibrationPoint = {point_index: index, point_count: total,
+        progress_percent: Math.min(100, Math.max(0, percent)), point_elapsed_ms: now - pointStartedMs};
+    if (!changed && !force && now - lastProgressMs < 200) return;
+    lastProgressMs = now;
+    const fps = performanceInfo.inference_fps;
+    const speed = fps === null ? '等待推理统计' : `推理 ${fps.toFixed(1)} Hz`;
+    const action = calibrationSettings.method === 'auto' ? '自动采样（45帧）' : '注视目标后点击（24帧）';
+    let warning = '';
+    if ((fps !== null && fps < 10 && now - pointStartedMs > 4000) || now - pointStartedMs > 10000) {
+        warning = ' · 采样偏慢；可取消休息，再切换点击采样';
+    }
+    status.textContent = `校准 ${index + 1}/${total} · ${Math.round(calibrationPoint.progress_percent)}% · ` +
+        `${action} · ${speed} · 本点 ${((now - pointStartedMs) / 1000).toFixed(1)}秒${warning}`;
+    send({type: 'calibration_progress', ...calibrationPoint, ...performanceInfo});
 }
 function sample(data, ts) {
     if (stopped) return;
@@ -80,7 +110,16 @@ async function connect(config) {
         if (now - lastDiagnostics < 1000) return;
         lastDiagnostics = now;
         // Do not pass SDK session/account objects across the bridge.
-        send({type: 'diagnostics', face_detected: !!stats.isFaceDetected});
+        const provider = sdk.estimator?.activeExecutionProvider;
+        performanceInfo = {
+            inference_fps: Number.isFinite(stats.fps) && stats.fps >= 0 ? stats.fps : null,
+            inference_ms: Number.isFinite(stats.totalMs) && stats.totalMs >= 0 ? stats.totalMs : null,
+            execution_provider: providers.has(provider) ? provider : 'unknown'
+        };
+        send({type: 'diagnostics', face_detected: !!stats.isFaceDetected, ...performanceInfo,
+            cross_origin_isolated: globalThis.crossOriginIsolated === true,
+            shared_array_buffer: typeof SharedArrayBuffer !== 'undefined'});
+        if (calibrating && calibrationPoint) calibrationProgress({index: calibrationPoint.point_index}, true);
         if (sdk.isPaused && !calibrating) {
             send({type: 'error', message: 'GazeFollower2 已暂停，请检查官方授权或项目额度。'});
         }
@@ -112,6 +151,7 @@ async function command(message) {
     if (message.command === 'begin_calibration') {
         const config = message.settings;
         calibrationSettings = config;
+        calibrationPoint = null;
         calibrating = true;
         sdk.setTrackingArea({x: 0, y: 0, width: innerWidth, height: innerHeight});
         sdk.setCalibrationPenalty(config.penalty);
@@ -121,8 +161,12 @@ async function command(message) {
         sdk.showVideo(false);
         sdk.showPredictionPoints(false);
         document.getElementById('video-anchor').style.display = 'none';
-        status.textContent = '注视目标 · 自动采样 · 取消将断开摄像头';
+        status.textContent = '注视目标 · 取消可休息，之后重新连接标定';
+        const clickOptions = config.method === 'click' ? {clickSampleCount: 24, preClickMs: 200, postClickDelay: 100} : {};
         sdk.startCalibration(config.mode, config.method, config.latency, config.order, {
+            ...clickOptions,
+            onPoint: point => calibrationProgress(point, true),
+            onProgress: point => calibrationProgress(point),
             onFinish: calibrationFinished
         });
     }

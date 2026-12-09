@@ -13,8 +13,12 @@ WebSDK 2.4.0，由安装包内置的 QtWebEngine 运行。普通标注与历史�
    按需申请摄像头权限；不会申请麦克风权限。初始化完成后自动返回设置面板。
 5. 点击“开始校准”，在所选显示器全屏注视官方目标。默认 13 点、随机顺序、自动采样，
    λ=30、补偿 78 ms、一欧元滤波开启，β=0.005。可在面板调整。
-   自动模式按 SDK 规则准备 1.5 秒并收集样本，不代表每个点总共仅显示 1.5 秒。
-6. 点击“独立验证（13点）”，注视随机出现的验证点，查看逐点偏差和统计。
+   自动模式每点准备 1.5 秒、采集 45 个特征帧、完成后停留 0.5 秒，低推理帧率会延长每点时间。
+   例如有效采样 5 Hz 时仅采样就约需 9 秒，不包含准备和换点时间。可用“切换点击采样”，
+   使用官方 24 帧点击模式（200 ms 回溯、100 ms 切点延迟），不改写自动采样算法。
+   “恢复截图参数”恢复以上标定参数，不覆盖实测尺寸、视距或密钥。
+6. 点击“独立验证（13点）”，按官方 Demo 节奏：每点稳定 0.5 秒、采样 1.5 秒、换点 0.15 秒，
+   13 点约 28 秒（不含调度和接收尾部样本的延迟）。不再无限等待样本数，样本不足会如实报告。
 7. 验证通过后开始记录，正常播放、暂停、选择猪只和编辑标注。可在眼动面板暂停、继续或结束。
 
 校准使用官方 `startCalibration`、`setCalibrationPenalty`、
@@ -56,6 +60,21 @@ SDK 校准未滤波坐标与输出滤波坐标按其实际字段保存，不将�
 的平方和开根号选择窗口。D3 的 ACC/RMS 与全部样本指标分列，不混用，也不借其窗口选择
 放宽通过门限。毫米和视角依赖真实屏幕尺寸与观看距离。任何统计门限都不是精度保证。
 
+D3 汇总同时显示 Demo 的平均 ACC 评级：小于 1.3°“优秀”、小于 2°“良好”、小于 3°“一般”，
+其余建议重校准。本工具的 D3 使用 SDK 标记有效的样本，Demo 则收集有限坐标；该过滤差异明确
+保留在记录中。D3 评级与全样本质检分开，不能用前者冒充全部样本达标。界面列出未达标点位、
+有效率及超限指标，区分“SDK 校准已完成”和“独立质检未通过”。
+
+## 标定速度
+
+摄像头是否检测到人脸、实际推理 Hz、每帧耗时和 SDK 执行后端显示在眼动面板；全屏校准显示
+当前点、采集百分比与耗时。推理偏慢时提示取消休息或切换点击采样，不减少官方自动模式的样本数。
+推理 Hz 不等同于摄像头采集帧率，也不等同于有效特征采样率。
+
+本机页面使用 COOP/COEP 跨源隔离，使官方 SDK 在 CPU 回退时可以启用多线程 WASM；
+不关闭浏览器沙箱、不强制绕过 GPU 限制。实际是否使用 WebGPU 或多线程以 SDK 上报为准，
+未上报时不推断后端。该改动不保证所有设备获得相同加速。
+
 ## 数据与回放
 
 数据保存在帧目录同级 `<片段名>__gaze/<会话ID>/`：
@@ -87,9 +106,17 @@ consume project credits. Keys are memory-only and never stored in recordings or 
 Defaults: 13 points, randomized order, automatic sampling, penalty 30, latency 78 ms,
 1-Euro smoothing with beta 0.005. Calibration and regression are performed by the SDK,
 not a Python reimplementation. There is no fallback to GazeFollower 1.
+Official auto dwell collects 45 feature frames after 1.5 seconds of preparation; it is not
+a fixed 1.5-second trial. Click mode uses 24 frames with a 200 ms look-back and 100 ms
+transition delay. The reset preset preserves physical measurements and the private key.
+Cross-origin isolation enables the SDK's multithreaded WASM fallback where supported;
+actual inference Hz/provider and per-point progress are shown, without forcing unsafe GPU flags.
 
 Independent validation uses 13 random targets and separately reports all-valid-sample
-errors and D3 best-window metrics. Best-window metrics do not loosen recording gates.
+errors and D3 best-window metrics. Each validation point settles for 500 ms, samples
+for 1500 ms and transitions for 150 ms, without waiting indefinitely for a sample count.
+Best-window metrics do not loosen recording gates. The demo-style mean-ACC rating is
+separate, and this tool filters D3 inputs by SDK validity rather than finite coordinates alone.
 SDK inference timestamps are mapped from browser performance.now() to Qt perf_counter_ns()
 using minimum-RTT probes; they are not hardware exposure timestamps.
 Delayed periodic clock probes are skipped without replacing the last good mapping;

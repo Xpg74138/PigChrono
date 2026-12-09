@@ -84,8 +84,11 @@ class GazeSetupDialog(QDialog):
         self.order, self.method, self.latency, self.smoothing = (QComboBox() for _ in range(4))
         self.order.addItem("随机顺序", "random")
         self.order.addItem("固定顺序", "sequential")
-        self.method.addItem("自动注视停留（1.5 秒准备）", "auto")
-        self.method.addItem("点击确认", "click")
+        self.method.addItem("自动：1.5 秒准备 + 45 帧采样", "auto")
+        self.method.addItem("点击：24 帧采样（较快）", "click")
+        self.method.setToolTip(
+            "官方自动模式需采满 45 个特征帧，低帧率时耗时更久；点击模式由你确认注视位置。"
+        )
         self.latency.addItem("78 ms（官方默认）", 78)
         self.latency.addItem("关闭", 0)
         self.smoothing.addItem("开启 · 一欧元滤波", True)
@@ -106,6 +109,22 @@ class GazeSetupDialog(QDialog):
             ("滤波 β", self.beta),
         ):
             form.addRow(title, field)
+        presets = QHBoxLayout()
+        self.official_preset = QPushButton("恢复截图参数")
+        self.click_preset = QPushButton("切换点击采样")
+        self.official_preset.setToolTip(
+            "13点、随机、自动、λ=30、78ms、一欧元β=0.005；不覆盖实测尺寸和密钥。"
+        )
+        self.click_preset.setToolTip(
+            "仅切换官方点击模式：每点24帧，点击前回溯200ms，切点延迟100ms。"
+        )
+        self.official_preset.clicked.connect(self.restore_official_settings)
+        self.click_preset.clicked.connect(
+            lambda: self.method.setCurrentIndex(self.method.findData("click"))
+        )
+        presets.addWidget(self.official_preset)
+        presets.addWidget(self.click_preset)
+        form.addRow("标定预设", presets)
         self.screen_width_cm.setValue(34.5)
         self.screen_height_cm.setValue(19.4)
         self.eye_distance_cm.setValue(60)
@@ -115,7 +134,8 @@ class GazeSetupDialog(QDialog):
         self.threshold.setValue(3)
         self.threshold.setSuffix(" %")
         self.threshold.setToolTip("独立验证中位误差上限，占屏幕对角线的百分比；P95 不超过其两倍。")
-        form.addRow("验证误差门限", self.threshold)
+        form.addRow("全样本质检门限", self.threshold)
+        form.addRow("验证协议", QLabel("13随机点 · 稳定0.5秒 + 采样1.5秒 · D3单独报告"))
         form_widget = QWidget()
         form_widget.setLayout(form)
         settings_scroll = QScrollArea()
@@ -196,6 +216,18 @@ class GazeSetupDialog(QDialog):
             beta=self.beta.value(),
         )
 
+    def restore_official_settings(self):
+        for field, value in (
+            (self.point_count, 13),
+            (self.order, "random"),
+            (self.method, "auto"),
+            (self.latency, 78),
+            (self.smoothing, True),
+        ):
+            field.setCurrentIndex(field.findData(value))
+        self.penalty.setValue(30)
+        self.beta.setValue(0.005)
+
     def clear_physical_geometry(self):
         for field in (self.screen_width_cm, self.screen_height_cm, self.eye_distance_cm):
             field.setValue(0)
@@ -245,8 +277,9 @@ class TargetDialog(QDialog):
         self.painted_ns = 0
         self.current_target = None
         self.accepted = 0
-        self.minimum_samples = 24
         self.minimum_duration_ns = 1_500_000_000
+        self.settling_duration_ns = 500_000_000
+        self.transition_until_ns = 0
         self.quality_hint = ""
 
     def center(self):
@@ -259,8 +292,10 @@ class TargetDialog(QDialog):
             self.update()
 
     def sample_quality(self, issues):
-        self.quality_hint = "；".join(QUALITY_LABELS.get(issue, issue) for issue in issues[:2])
-        self.update()
+        hint = "；".join(QUALITY_LABELS.get(issue, issue) for issue in issues[:2])
+        if self.quality_hint != hint:
+            self.quality_hint = hint
+            self.update()
 
     def begin_sampling(self):
         if self.stage != "ready":
@@ -278,8 +313,8 @@ class TargetDialog(QDialog):
                 (position.x() - screen.x()) / screen.width(),
                 (position.y() - screen.y()) / screen.height(),
             ],
-            from_ns=now + 200_000_000,
-            until_ns=now + 6_200_000_000,
+            from_ns=now,
+            until_ns=now + self.minimum_duration_ns,
         )
         self.accepted = 0
         self.pointPresented.emit(dict(self.current_target))
@@ -296,26 +331,21 @@ class TargetDialog(QDialog):
         if not self.presented:
             return
         now = time.perf_counter_ns()
-        if self.stage == "settling" and now - self.painted_ns >= 1_000_000_000:
+        if self.stage == "settling" and now - self.painted_ns >= self.settling_duration_ns:
             self.stage = "ready"
             self.begin_sampling()
         elif self.stage == "sampling":
-            elapsed = now - self.current_target["from_ns"]
-            if elapsed >= self.minimum_duration_ns and self.accepted >= self.minimum_samples:
+            if now >= self.current_target["until_ns"]:
                 self.close_point()
-                self.next_point()
-            elif now >= self.current_target["until_ns"]:
-                self.close_point()
-                self.stage = "retry"
+                self.stage = "transition"
+                self.transition_until_ns = now + 150_000_000
+        elif self.stage == "transition" and now >= self.transition_until_ns:
+            self.next_point()
         self.update()
 
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key_Space, Qt.Key_Return, Qt.Key_Enter):
-            if self.stage == "retry":
-                self.stage, self.presented = "settling", False
-                self.update()
-            else:
-                self.begin_sampling()
+            self.begin_sampling()
             event.accept()
             return
         super().keyPressEvent(event)
@@ -328,11 +358,7 @@ class TargetDialog(QDialog):
             )
             <= 50
         ):
-            if self.stage == "retry":
-                self.stage, self.presented = "settling", False
-                self.update()
-            else:
-                self.begin_sampling()
+            self.begin_sampling()
             event.accept()
             return
         super().mousePressEvent(event)
@@ -344,9 +370,9 @@ class TargetDialog(QDialog):
         painter.setPen(QColor("#25334a"))
         hint = {
             "settling": "先稳定注视圆点",
-            "ready": "保持注视 · 空格或点击圆点开始",
-            "sampling": f"有效样本 {self.accepted}/{self.minimum_samples} · 保持头部不动",
-            "retry": f"有效样本不足（{self.accepted}/{self.minimum_samples}）· 空格或点击重采",
+            "ready": "自动采样",
+            "sampling": f"采集 1.5 秒 · 有效样本 {self.accepted} · 保持头部不动",
+            "transition": f"已采集 {self.accepted} 个有效样本 · 即将换点",
         }[self.stage]
         painter.drawText(
             self.rect().adjusted(20, 15, -20, -15),
@@ -444,14 +470,26 @@ class ValidationReportDialog(QDialog):
             method = QLabel("GazeFollower2 官方校准 · 本表为独立验证")
             method.setWordWrap(True)
             layout.addWidget(method)
+        summary = result.get("d3_summary")
+        if summary:
+            label = QLabel(
+                f"D3 平均 ACC {summary['mean_accuracy_degrees']:.2f}° · "
+                f"RMS {summary['mean_rms_degrees']:.2f}° · {summary['grade']}（仅 SDK 有效样本）"
+            )
+            label.setWordWrap(True)
+            layout.addWidget(label)
+        if result.get("failure_reasons"):
+            label = QLabel("全样本质检未通过：" + "；".join(result["failure_reasons"]))
+            label.setWordWrap(True)
+            layout.addWidget(label)
         layout.addWidget(ValidationMap(result, screen_size), 1)
         headers = ["点位", "有效 / 总样本", "中位 %", "P95 %"]
         if physical:
             headers += ["中位 °", "P95 °", "中位 mm"]
         has_d3 = any(point.get("d3") for point in result["points"])
         if has_d3:
-            headers += ["D3 ACC °", "D3 RMS °"]
-        headers.append("结果")
+            headers += ["D3 ACC °", "D3 RMS °", "窗口样本"]
+        headers.append("全样本质检")
         table = QTableWidget(len(result["points"]), len(headers))
         table.setHorizontalHeaderLabels(headers)
         table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
@@ -477,6 +515,7 @@ class ValidationReportDialog(QDialog):
                     f"{d3[key]:.2f}" if key in d3 else "—"
                     for key in ("accuracy_degrees", "rms_degrees")
                 ]
+                values.append(str(d3["window_samples"]) if "window_samples" in d3 else "—")
             values.append("✓ 达标" if point["passed"] else "! 未达标")
             for column, value in enumerate(values):
                 table.setItem(row, column, QTableWidgetItem(value))
@@ -495,7 +534,7 @@ class ValidationReportDialog(QDialog):
             summary.setWordWrap(True)
             layout.addWidget(summary)
         note = QLabel(
-            "中位/P95 使用全部有效样本；D3 单列为最佳 25 样本窗口指标，不参与通过门限。"
+            "中位/P95 使用全部有效样本；D3 选最佳25样本窗口，不足25时用现有样本，不参与质检门限。"
             "验证点不训练模型。"
         )
         note.setWordWrap(True)

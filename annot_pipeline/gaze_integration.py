@@ -18,7 +18,7 @@ from annot_pipeline.gaze_data import (
     project_sample,
     validation_result,
 )
-from annot_pipeline.gaze_metrics import d3_metrics
+from annot_pipeline.gaze_metrics import d3_metrics, d3_summary
 from annot_pipeline.gaze_ui import (
     GazeSetupDialog,
     TargetDialog,
@@ -134,6 +134,8 @@ class GazeController(QObject):
             ui.smoothing,
             ui.penalty,
             ui.beta,
+            ui.official_preset,
+            ui.click_preset,
         ):
             field.setEnabled(not busy)
         for field in (ui.screen_width_cm, ui.screen_height_cm, ui.eye_distance_cm):
@@ -224,15 +226,36 @@ class GazeController(QObject):
             )
         elif kind == "sample":
             self.sample(message)
+        elif kind == "calibration_progress" and self.phase == "calibration":
+            index, count = message.get("point_index", 0), message.get("point_count", 13)
+            progress = message.get("progress_percent", 0)
+            self.set_state(f"SDK 校准 {index + 1}/{count} · 本点 {progress:.0f}%")
         elif kind == "diagnostics":
             self.backend["diagnostics"] = {k: v for k, v in message.items() if k != "type"}
             self.log_event("tracking_diagnostics", **self.backend["diagnostics"])
             if not message.get("face_detected"):
                 self.last_tracking_valid = False
             if self.dialog:
-                self.dialog.camera_metrics.setText(
-                    "✓ 检测到人脸" if message.get("face_detected") else "未检测到人脸"
-                )
+                details = ["✓ 检测到人脸" if message.get("face_detected") else "未检测到人脸"]
+                fps, latency = message.get("inference_fps"), message.get("inference_ms")
+                if isinstance(fps, (int, float)):
+                    details.append(f"推理 {fps:.1f} Hz")
+                if isinstance(latency, (int, float)):
+                    details.append(f"{latency:.0f} ms/帧")
+                provider = message.get("execution_provider", "unknown")
+                if provider.startswith("webgpu"):
+                    details.append("WebGPU")
+                elif provider.startswith("wasm"):
+                    details.append(
+                        "CPU · 3线程"
+                        if "3threads" in provider
+                        else "CPU · 1线程"
+                        if "1thread" in provider
+                        else "CPU"
+                    )
+                if fps is not None and 0 < fps < 10:
+                    details.append("⚠ 自动校准较慢，可切换点击采样")
+                self.dialog.camera_metrics.setText(" · ".join(details))
 
     def monitor_signature(self):
         if self.monitor is None:
@@ -355,6 +378,14 @@ class GazeController(QObject):
                     physical,
                     self.screen_rect[2:],
                 )
+        self.validation["d3_summary"] = d3_summary(self.validation["points"])
+        self.validation["protocol"] = dict(
+            target_count=len(self.validation_windows),
+            settling_ms=500,
+            sampling_ms=1500,
+            transition_ms=150,
+            timing="fixed-duration-no-sample-count-wait",
+        )
         self.validation["camera_resolution"] = [
             self.backend.get("camera_width"),
             self.backend.get("camera_height"),
@@ -377,13 +408,29 @@ class GazeController(QObject):
                 + f"\n视角（近似）· 中位 {result['median_error_degrees']:.2f}° · "
                 f"P95 {result['p95_error_degrees']:.2f}° · 中位 {result['median_error_mm']:.1f} mm"
             )
-        self.set_state(
-            "验证通过 · 可以记录"
-            if result["passed"]
-            else (
-                f"验证未通过 · 中位需 ≤{result['max_error_percent']:.1f}%、"
-                f"P95 ≤{2 * result['max_error_percent']:.1f}% · 查看验证点位"
+        d3 = result["d3_summary"]
+        if d3:
+            self.dialog.metrics.setText(
+                f"D3 · ACC {d3['mean_accuracy_degrees']:.2f}° · "
+                f"RMS {d3['mean_rms_degrees']:.2f}° · {d3['grade']}\n" + self.dialog.metrics.text()
             )
+        reasons = []
+        missing = [
+            str(point["index"] + 1) for point in result["points"] if point["valid_count"] < 8
+        ]
+        if missing:
+            reasons.append("点位 " + ",".join(missing) + " 有效样本少于8")
+        if result["valid_ratio"] < 0.7:
+            reasons.append(f"有效率 {result['valid_ratio']:.0%} <70%")
+        if med is not None and med > result["max_error_percent"]:
+            reasons.append(f"中位 {med:.2f}% >{result['max_error_percent']:.1f}%")
+        if p95 is not None and p95 > 2 * result["max_error_percent"]:
+            reasons.append(f"P95 {p95:.2f}% >{2 * result['max_error_percent']:.1f}%")
+        result["failure_reasons"] = reasons
+        self.set_state(
+            "SDK 校准已完成 · 全样本质检通过 · 可以记录"
+            if result["passed"]
+            else "SDK 校准已完成 · 全样本质检未通过 · " + "；".join(reasons)
         )
 
     def show_validation_report(self):

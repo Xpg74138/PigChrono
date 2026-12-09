@@ -8,8 +8,15 @@ from types import SimpleNamespace
 import pytest
 
 from annot_pipeline.gaze_data import validation_result
-from annot_pipeline.gaze_metrics import d3_metrics
-from annot_pipeline.gaze_web import RESOURCES, SDK_URL, BrowserClock, WebBackend, WebBridge
+from annot_pipeline.gaze_metrics import d3_metrics, d3_summary
+from annot_pipeline.gaze_web import (
+    RESOURCES,
+    SDK_URL,
+    BrowserClock,
+    LocalPageServer,
+    WebBackend,
+    WebBridge,
+)
 
 
 def test_browser_clock_uses_minimum_round_trip_and_never_assumes_shared_epoch(monkeypatch):
@@ -103,6 +110,30 @@ def test_web_bridge_exposes_only_bounded_messages_not_file_or_process_access():
     assert not messages
     bridge.message(json.dumps({"type": "sample", "sequence": 1}))
     assert messages == [{"type": "sample", "sequence": 1}]
+
+
+def test_local_page_opts_into_isolation_for_official_wasm_threads():
+    server = LocalPageServer.__new__(LocalPageServer)
+    server.prefix, server.pending = "/test-token/", {}
+    server.serverPort = lambda: 32100
+    written = []
+
+    class Socket:
+        def readAll(self):
+            return b"GET /test-token/ HTTP/1.1\r\nHost: 127.0.0.1:32100\r\n\r\n"
+
+        def write(self, data):
+            written.append(data)
+
+        def disconnectFromHost(self):
+            pass
+
+    server.respond(Socket())
+    header = written[0].split(b"\r\n\r\n", 1)[0]
+    assert b"200 OK" in header
+    assert b"Cross-Origin-Opener-Policy: same-origin" in header
+    assert b"Cross-Origin-Embedder-Policy: credentialless" in header
+    assert b"Access-Control-Allow-Origin: *" not in header
 
 
 @pytest.mark.parametrize(
@@ -207,6 +238,19 @@ def test_d3_geometry_converts_angular_error_and_excludes_invalid_samples():
     assert d3_metrics([], [0.5, 0.5], geometry, [2000, 1000]) is None
 
 
+@pytest.mark.parametrize(
+    "accuracy,grade", [(1.29, "优秀"), (1.3, "良好"), (2, "一般"), (3, "建议重校准")]
+)
+def test_d3_summary_uses_demo_rating_without_modifying_quality_gate(accuracy, grade):
+    points = [dict(d3=dict(accuracy_degrees=accuracy, rms_degrees=0.4), passed=False)] * 13
+    summary = d3_summary(points)
+    assert summary["mean_accuracy_degrees"] == pytest.approx(accuracy)
+    assert summary["grade"] == grade and summary["complete"]
+    assert all(not point["passed"] for point in points)
+    assert d3_summary(points + [dict(d3=None)])["grade"] == "点位不完整"
+    assert d3_summary([dict(d3=None)]) is None
+
+
 def test_javascript_transport_contract_with_fake_sdk_without_camera_or_network(tmp_path):
     node = shutil.which("node")
     if not node:
@@ -217,6 +261,8 @@ def test_javascript_transport_contract_with_fake_sdk_without_camera_or_network(t
     source = source.replace("await import(SDK_URL)", "({default: window.GazeFollower2})")
     prelude = r"""
 const calls=[], messages=[], handlers={};
+let fakeNow=10000;
+globalThis.performance={now:()=>fakeNow};
 const anchor={append(){},style:{}};
 globalThis.document={getElementById(){return anchor}};
 globalThis.innerWidth=1536;globalThis.innerHeight=960;
@@ -228,7 +274,9 @@ const fakeBridge={message(raw){messages.push(JSON.parse(raw))},clock(t,cb){cb(St
 globalThis.QWebChannel=function(_,cb){this.task=cb({objects:{pigchrono:fakeBridge}})};
 globalThis.window={GazeFollower2:{isPaused:false,isCalibrated:false,
  async register(c){calls.push(['register',c.participant_id])},
- setGazeListener(fn){this.listener=fn},setStatsListener(){},async begin(){calls.push(['begin'])},
+ setGazeListener(fn){this.listener=fn},setStatsListener(fn){this.statsListener=fn},
+ async begin(){calls.push(['begin'])},
+ estimator:{activeExecutionProvider:'wasm-cpu-3threads-worker'},
  showVideo(){},showPredictionPoints(){},videoElement:{},overlayCanvas:{},
  setTrackingArea(area){calls.push(['area',area.width,area.height])},
  setCalibrationPenalty(x){this.penalty=x},getCalibrationPenalty(){return this.penalty},
@@ -243,18 +291,23 @@ await new Promise(r=>setImmediate(r));
 subscriber(JSON.stringify({command:'begin_calibration',settings:{mode:'13-point',method:'auto',
  order:'random',latency:78,penalty:30,beta:.005,smoothing:true}}));
 await new Promise(r=>setImmediate(r));
+window.GazeFollower2.options.onPoint({index:0,total:13});
+window.GazeFollower2.options.onProgress({index:0,total:13,progress:50});
+fakeNow+=1000;
+window.GazeFollower2.statsListener({isFaceDetected:true,fps:5,totalMs:180});
 window.GazeFollower2.isCalibrated=true;window.GazeFollower2.options.onFinish();
 window.GazeFollower2.listener(null,null);
 window.GazeFollower2.listener({x:768,y:480,valid:true},null);
 window.GazeFollower2.listener({x:768,y:480,valid:true},NaN);
 window.GazeFollower2.listener({x:768,y:480,valid:true},1200);
-subscriber(JSON.stringify({command:'begin_calibration',settings:{mode:'13-point',method:'auto',
+subscriber(JSON.stringify({command:'begin_calibration',settings:{mode:'13-point',method:'click',
  order:'random',latency:78,penalty:30,beta:.005,smoothing:true}}));
 await new Promise(r=>setImmediate(r));
+const clickOptions=window.GazeFollower2.options;
 window.GazeFollower2.listener(null,null);window.GazeFollower2.options.onFinish();
 subscriber(JSON.stringify({command:'stop'}));
 window.GazeFollower2.listener(null,null);
-console.log(JSON.stringify({calls,messages}));
+console.log(JSON.stringify({calls,messages,clickOptions}));
 """
     script = tmp_path / "host-contract.mjs"
     script.write_text(prelude + source + ending)
@@ -272,6 +325,13 @@ console.log(JSON.stringify({calls,messages}));
     ]
     assert sum(m["type"] == "calibrated" for m in data["messages"]) == 2
     assert sum(m["type"] == "sample" for m in data["messages"]) == 1
+    progress = [m for m in data["messages"] if m["type"] == "calibration_progress"]
+    assert any(m["point_index"] == 0 and m["progress_percent"] == 50 for m in progress)
+    assert any(m["inference_fps"] == 5 for m in progress)
+    diagnostics = next(m for m in data["messages"] if m["type"] == "diagnostics")
+    assert diagnostics["execution_provider"] == "wasm-cpu-3threads-worker"
+    assert diagnostics["inference_ms"] == 180
+    assert data["clickOptions"] == dict(clickSampleCount=24, preClickMs=200, postClickDelay=100)
     assert "fake-private-key" not in result.stdout and ["end"] in data["calls"]
 
 
