@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 import random
-import sys
 import time
 import uuid
 from bisect import bisect_right
@@ -17,7 +16,6 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
-    QFileDialog,
     QFormLayout,
     QFrame,
     QGridLayout,
@@ -28,7 +26,6 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSlider,
-    QSpinBox,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -46,35 +43,12 @@ class GazeSetupDialog(QDialog):
         self.resize(530, 620)
         layout = QVBoxLayout(self)
         form = QFormLayout()
-        self.python = QLineEdit(controller.default_python(), self)
-        builtin = controller.bundled_program()
-        frozen = getattr(sys, "frozen", False)
-        self.runtime = QLabel(
-            "内置眼动后端" if builtin else ("内置组件缺失" if frozen else "源码开发环境")
-        )
-        form.addRow("运行环境", self.runtime)
-        # Installed users never need to choose Python or manage dependencies.
-        if not builtin and not frozen:
-            path_row = QHBoxLayout()
-            path_row.addWidget(self.python)
-            browse = QPushButton("选择")
-            browse.clicked.connect(self.choose_python)
-            path_row.addWidget(browse)
-            form.addRow("开发环境 Python", path_row)
-        else:
-            self.python.hide()
-        self.camera = QSpinBox()
-        self.camera.setRange(0, 20)
-        form.addRow("摄像头编号", self.camera)
-        self.resolution = QComboBox()
-        for title, value in (
-            ("480p（官方默认）", "640x480"),
-            ("720p", "1280x720"),
-            ("1080p", "1920x1080"),
-        ):
-            self.resolution.addItem(title, value)
-        self.resolution.setToolTip("请求摄像头原生分辨率；连接后显示实际值。低帧率时可降低一级。")
-        form.addRow("摄像头分辨率", self.resolution)
+        form.addRow("眼动后端", QLabel("GazeFollower2 WebSDK 2.4.0"))
+        self.project_key = QLineEdit()
+        self.project_key.setEchoMode(QLineEdit.Password)
+        self.project_key.setPlaceholderText("自己的 Project Key（不保存）")
+        self.project_key.setToolTip("项目需允许 127.0.0.1 域名；官方授权可能消耗项目额度。")
+        form.addRow("Project Key", self.project_key)
         self.screen = QComboBox()
         for screen in controller.window.screen().virtualSiblings():
             self.screen.addItem(
@@ -106,7 +80,36 @@ class GazeSetupDialog(QDialog):
         self.point_count = QComboBox()
         self.point_count.addItem("13 点（推荐）", 13)
         self.point_count.addItem("9 点", 9)
-        form.addRow("校准点数", self.point_count)
+        form.addRow("标定点阵", self.point_count)
+        self.order, self.method, self.latency, self.smoothing = (QComboBox() for _ in range(4))
+        self.order.addItem("随机顺序", "random")
+        self.order.addItem("固定顺序", "sequential")
+        self.method.addItem("自动注视停留（1.5 秒准备）", "auto")
+        self.method.addItem("点击确认", "click")
+        self.latency.addItem("78 ms（官方默认）", 78)
+        self.latency.addItem("关闭", 0)
+        self.smoothing.addItem("开启 · 一欧元滤波", True)
+        self.smoothing.addItem("关闭", False)
+        self.penalty, self.beta = QDoubleSpinBox(), QDoubleSpinBox()
+        self.penalty.setRange(0.0001, 1000)
+        self.penalty.setDecimals(4)
+        self.penalty.setValue(30)
+        self.beta.setRange(0.0001, 1)
+        self.beta.setDecimals(4)
+        self.beta.setValue(0.005)
+        for title, field in (
+            ("呈现顺序", self.order),
+            ("交互采集方式", self.method),
+            ("校准惩罚 λ", self.penalty),
+            ("硬件时延补偿", self.latency),
+            ("视线平滑", self.smoothing),
+            ("滤波 β", self.beta),
+        ):
+            form.addRow(title, field)
+        self.screen_width_cm.setValue(34.5)
+        self.screen_height_cm.setValue(19.4)
+        self.eye_distance_cm.setValue(60)
+        form.addRow("", QLabel("物理尺寸为示例预设，请改为实际屏幕尺寸和视距。"))
         self.threshold = QDoubleSpinBox()
         self.threshold.setRange(0.5, 10)
         self.threshold.setValue(3)
@@ -123,29 +126,21 @@ class GazeSetupDialog(QDialog):
         settings_scroll.setMaximumHeight(340)
         settings_scroll.setWidget(form_widget)
         layout.addWidget(settings_scroll, 2)
-        self.consent = QCheckBox("同意本机眼动采集；不保存人脸视频")
+        self.consent = QCheckBox("同意摄像头采集与官方联网授权（可能消耗项目额度）")
         layout.addWidget(self.consent)
         notice = QLabel(
-            '<a href="https://github.com/GanchengZhu/GazeFollower">GazeFollower</a>'
-            " · CC BY-NC-SA 4.0 · 非商业用途，保留第三方授权。"
+            '<a href="https://github.com/GanchengZhu/GazeFollower2">GazeFollower2</a>'
+            " · 摄像头在本机处理，不保存人脸视频"
         )
-        notice.setWordWrap(True)
         notice.setOpenExternalLinks(True)
+        notice.setWordWrap(True)
         layout.addWidget(notice)
-        self.preview = QLabel("摄像头未启用")
-        self.preview.setAlignment(Qt.AlignCenter)
-        self.preview.setMinimumHeight(96)
-        layout.addWidget(self.preview, 1)
         self.quality = QLabel("采样质量 · 未连接")
         self.quality.setWordWrap(True)
         self.quality.setTextInteractionFlags(Qt.TextSelectableByMouse)
         layout.addWidget(self.quality)
-        self.camera_metrics = QLabel("读帧 / 推理速率 · 等待采样")
+        self.camera_metrics = QLabel("GazeFollower2 · 未连接")
         self.camera_metrics.setWordWrap(True)
-        self.camera_metrics.setToolTip(
-            "软件耗时从摄像头读取完成到推理完成，不含硬件曝光和驱动缓冲延迟。"
-            "预览最多刷新 10 次/秒，不代表摄像头或眼动采样速率。"
-        )
         layout.addWidget(self.camera_metrics)
         self.status = QLabel("未连接")
         self.status.setWordWrap(True)
@@ -157,7 +152,7 @@ class GazeSetupDialog(QDialog):
         buttons = QGridLayout()
         self.connect_button = QPushButton("连接摄像头")
         self.calibrate = QPushButton("开始校准")
-        self.validate = QPushButton("独立五点验证")
+        self.validate = QPushButton("独立验证（13点）")
         self.record = QPushButton("开始记录")
         self.pause = QPushButton("暂停记录")
         self.stop = QPushButton("结束记录")
@@ -190,10 +185,16 @@ class GazeSetupDialog(QDialog):
         self.replay.clicked.connect(controller.replay)
         self.report.clicked.connect(controller.show_validation_report)
 
-    def choose_python(self):
-        path, _ = QFileDialog.getOpenFileName(self, "选择安装了 GazeFollower 的 Python")
-        if path:
-            self.python.setText(path)
+    def calibration_settings(self):
+        return dict(
+            mode=f"{self.point_count.currentData()}-point",
+            order=self.order.currentData(),
+            method=self.method.currentData(),
+            penalty=self.penalty.value(),
+            latency=self.latency.currentData(),
+            smoothing=self.smoothing.currentData(),
+            beta=self.beta.value(),
+        )
 
     def clear_physical_geometry(self):
         for field in (self.screen_width_cm, self.screen_height_cm, self.eye_distance_cm):
@@ -215,105 +216,17 @@ class GazeSetupDialog(QDialog):
         super().done(result)
 
 
-class OfficialCalibrationDialog(QDialog):
-    """Paint the SDK state; never select points or control its sampling clock."""
-
-    started = Signal()
-
-    def __init__(self, screen, parent=None, *, target_image=None):
-        super().__init__(parent, Qt.Window)
-        self.screen_geometry = screen.geometry()
-        self.setWindowModality(Qt.ApplicationModal)
-        self.setWindowTitle("官方校准")
-        self.setGeometry(self.screen_geometry)
-        self.winId()
-        self.windowHandle().setScreen(screen)
-        self.running = False
-        self.sdk_state = None
-        self.quality_hint = ""
-        self.target_image = target_image or QPixmap()
-
-    def center(self):
-        xy = self.sdk_state["xy"] if self.sdk_state else [0.5, 0.5]
-        screen = self.screen_geometry
-        global_point = QPointF(
-            screen.x() + round(xy[0] * screen.width()),
-            screen.y() + round(xy[1] * screen.height()),
-        )
-        return global_point - QPointF(self.mapToGlobal(self.rect().topLeft()))
-
-    def show_state(self, state):
-        self.sdk_state = state
-        self.update()
-
-    def sample_quality(self, issues):
-        self.quality_hint = "；".join(
-            QUALITY_LABELS.get(issue, issue) for issue in issues if issue != "uncalibrated"
-        )
-        self.update()
-
-    def keyPressEvent(self, event):
-        if event.key() == Qt.Key_Space:
-            if not self.running:
-                self.running = True
-                self.started.emit()
-                self.update()
-            event.accept()
-            return
-        super().keyPressEvent(event)
-
-    def paintEvent(self, _event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.fillRect(self.rect(), Qt.white)
-        painter.setPen(Qt.black)
-        if not self.running:
-            painter.drawText(self.rect(), Qt.AlignCenter, "请注视圆点\n空格开始 · Esc 取消")
-        elif self.sdk_state:
-            state = self.sdk_state
-            if not state["collecting"]:
-                painter.drawText(self.rect(), Qt.AlignCenter, "正在拟合官方校准模型…")
-            else:
-                rect = QRectF(0, 0, 70, 70)
-                rect.moveCenter(self.center())
-                if not self.target_image.isNull():
-                    painter.drawPixmap(rect.toRect(), self.target_image)
-                else:
-                    painter.setBrush(Qt.black)
-                    painter.drawEllipse(rect)
-                painter.setPen(Qt.white)
-                painter.drawText(rect, Qt.AlignCenter, str(state["progress"]))
-                painter.setPen(Qt.black)
-                name = (
-                    "中心预备"
-                    if state["index"] == 0
-                    else f"点位 {state['index']}/{state['point_count']}"
-                )
-                painter.drawText(
-                    self.rect().adjusted(20, 15, -20, -15),
-                    Qt.AlignTop | Qt.AlignHCenter,
-                    f"{name} · {state['accepted']}/{state['required']} · Esc 取消",
-                )
-        if self.quality_hint:
-            painter.drawText(
-                self.rect().adjusted(20, 15, -20, -20),
-                Qt.AlignBottom | Qt.AlignHCenter,
-                self.quality_hint,
-            )
-        painter.end()
-
-
 class TargetDialog(QDialog):
     pointPresented = Signal(dict)
     pointClosed = Signal(dict)
     completed = Signal()
 
-    def __init__(self, screen, mode, parent=None):
+    def __init__(self, screen, mode, parent=None, *, points=None):
         super().__init__(parent, Qt.Window)
         if mode != "validation":
             raise ValueError("校准必须使用官方 SDK 点位与采样状态。")
         self.mode = mode
-        self.points = VALIDATION_POINTS
+        self.points = points if points is not None else VALIDATION_POINTS
         self.screen_geometry = screen.geometry()
         self.order = list(range(len(self.points)))
         random.SystemRandom().shuffle(self.order)
@@ -527,15 +440,17 @@ class ValidationReportDialog(QDialog):
                 )
             )
         layout.addWidget(QLabel("蓝色十字：目标 · 橙色圆点：预测中位位置 · 连线：偏移"))
-        details = result.get("calibration", {}).get("details", {})
-        if details.get("mapping") == "official-python-svr":
-            method = QLabel("官方 Python SVR 校准 · HeuristicFilter · 本表为独立验证")
+        if result.get("calibration", {}).get("algorithm") == "GazeFollower2-MultivariateRidge":
+            method = QLabel("GazeFollower2 官方校准 · 本表为独立验证")
             method.setWordWrap(True)
             layout.addWidget(method)
         layout.addWidget(ValidationMap(result, screen_size), 1)
         headers = ["点位", "有效 / 总样本", "中位 %", "P95 %"]
         if physical:
             headers += ["中位 °", "P95 °", "中位 mm"]
+        has_d3 = any(point.get("d3") for point in result["points"])
+        if has_d3:
+            headers += ["D3 ACC °", "D3 RMS °"]
         headers.append("结果")
         table = QTableWidget(len(result["points"]), len(headers))
         table.setHorizontalHeaderLabels(headers)
@@ -556,10 +471,17 @@ class ValidationReportDialog(QDialog):
                     (f"{point[key]:.2f}" if point.get(key) is not None else "—")
                     for key in ("median_error_degrees", "p95_error_degrees", "median_error_mm")
                 ]
+            if has_d3:
+                d3 = point.get("d3") or {}
+                values += [
+                    f"{d3[key]:.2f}" if key in d3 else "—"
+                    for key in ("accuracy_degrees", "rms_degrees")
+                ]
             values.append("✓ 达标" if point["passed"] else "! 未达标")
             for column, value in enumerate(values):
                 table.setItem(row, column, QTableWidgetItem(value))
-        table.setMaximumHeight(195)
+        table.setMinimumHeight(150)
+        table.setMaximumHeight(330)
         layout.addWidget(table)
         rejected = result.get("quality_rejected_counts", {})
         if rejected:
@@ -573,7 +495,8 @@ class ValidationReportDialog(QDialog):
             summary.setWordWrap(True)
             layout.addWidget(summary)
         note = QLabel(
-            "误差按全部有效样本计算，占屏幕对角线；未选择最接近目标的窗口，也未用验证点训练模型。"
+            "中位/P95 使用全部有效样本；D3 单列为最佳 25 样本窗口指标，不参与通过门限。"
+            "验证点不训练模型。"
         )
         note.setWordWrap(True)
         layout.addWidget(note)

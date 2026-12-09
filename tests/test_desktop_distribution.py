@@ -107,7 +107,7 @@ def test_windows_preview_builds_installs_and_uploads_without_publishing():
     assert "retention-days: 14" in workflow
     assert "gh release" not in workflow and "contents: write" not in workflow
     script = (root / "scripts/build_windows_installer.ps1").read_text(encoding="utf-8")
-    assert "gaze-runtime\\PigChronoGaze.exe" in script
+    assert "QtWebEngineProcess.exe" in script
     assert "scripts/smoke_desktop.py" in script and "Start-Process $installer" in script
     release = (root / ".github/workflows/release.yml").read_text(encoding="utf-8")
     assert "build_windows_installer.ps1 -Version" in release
@@ -213,8 +213,8 @@ def test_build_dry_run_creates_no_artifacts(tmp_path):
     )
     plan = json.loads(result.stdout)
     assert "PyInstaller" in plan["command"] and plan["deb"].endswith(".deb")
-    assert plan["gaze"]["destination"].replace("\\", "/").endswith("PigChrono/gaze-runtime")
-    assert plan["gaze"]["requirements"].endswith("gaze-requirements.txt")
+    assert plan["gaze"]["backend"] == "GazeFollower2"
+    assert plan["gaze"]["runtime"] == "QtWebEngine"
     assert not output.exists()
 
 

@@ -27,6 +27,10 @@ def main(argv: list[str] | None = None) -> None:
     from annot_pipeline.workbench_ui import ManualWorkbenchWindow
 
     QApplication.setAttribute(Qt.AA_DontUseNativeDialogs)
+    QApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
+    from annot_pipeline.gaze_web import prepare_webengine
+
+    prepare_webengine()
     app = QApplication.instance() or QApplication(sys.argv)
     app.setOrganizationName("PigChrono")
     app.setApplicationName("Annotator")

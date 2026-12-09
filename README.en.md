@@ -25,8 +25,8 @@ intervals on a two-lane timeline using frame sequences from fixed-camera videos.
 
 Download native installers from [GitHub Releases](https://github.com/Xpg74138/PigChrono/releases):
 
-- Windows 10/11 x64: run `PigChrono-0.0.5-Windows-x64-Setup.exe`.
-- Ubuntu 22.04/24.04 amd64: run `sudo apt install ./pigchrono_0.0.5_amd64.deb`.
+- Windows 10/11 x64: run `PigChrono-0.0.6-Windows-x64-Setup.exe`.
+- Ubuntu 22.04/24.04 amd64: run `sudo apt install ./pigchrono_0.0.6_amd64.deb`.
 
 Launch PigChrono from the application menu. Python is bundled. Windows installers
 are not code-signed. Release notes and SHA-256 checksums accompany the downloads.
@@ -75,18 +75,16 @@ pigchrono --clip-dir workspace/demo/frames
 
 ## Optional gaze recording
 
-Full desktop builds include a private gaze runtime and public models; no separate
-Python setup or model download is needed. Open **Gaze** or press `Ctrl+Shift+G`,
-complete 13-point calibration (9 points optional) and independent five-point validation,
-then record while annotating. Gaze is linked to displayed frames, subjects, labels and
-annotation revisions, with a separate replay canvas. Explicit consent is required;
-face video is not saved. See the [gaze guide](docs/gaze.md) for setup, storage, quality
-limits and third-party licensing. The gaze component retains GazeFollower's
-CC BY-NC-SA 4.0 terms, including its NonCommercial condition.
-Calibration directly uses GazeFollower's official Python controller, SVR and heuristic filter.
-Press Space to start; the SDK advances targets automatically. Capture defaults to 480p,
-with optional 720p / 1080p. The panel reports actual resolution and read/inference rates.
-**View validation points** shows independent spatial errors.
+Gaze recording uses the official GazeFollower2 WebSDK 2.4.0 in bundled QtWebEngine.
+Open **Gaze** (`Ctrl+Shift+G`), enter your personal Project Key, participant ID and
+screen geometry. Defaults are 13 randomized points, automatic sampling, penalty 30,
+latency 78 ms and 1-Euro beta 0.005. Independent validation uses 13 random targets.
+Recording links gaze to frames, subjects, labels and revisions; offline replay is available.
+
+Capture requires network access and official project authorization; calibration may consume
+credits. No demonstration key is included; keys are memory-only and never saved in recordings.
+Face video is not saved. Ordinary annotation and existing replay need no key.
+See the [gaze guide](docs/gaze.md) and [third-party notices](packaging/INSTALLER-NOTICES.txt).
 
 ## Input data
 
@@ -270,18 +268,16 @@ python scripts/build_desktop.py         # Windows
 
 Output: `build/desktop/`. Windows produces a complete `dist/PigChrono/` runtime
 directory; compile `packaging/windows.iss` with Inno Setup to create the installer.
-Ubuntu output is `pigchrono_0.0.5_amd64.deb`.
-The builder creates an isolated gaze build environment using the
-[pinned requirements](packaging/gaze-requirements.txt), then ships only the frozen
-backend under `dist/PigChrono/gaze-runtime/`. Building requires network access;
-installed recording/replay is offline. Build and installation checks run real model
-inference on a public example image without opening a camera.
+Ubuntu output is `pigchrono_0.0.6_amd64.deb`.
+The installer includes QtWebEngine, QtWebChannel and local bridge assets, with no
+separate Python gaze environment or GazeFollower 1 models. Installer checks do not
+access cameras or authorize the SDK. Actual capture requires network access and a personal key.
 
 The [release workflow](.github/workflows/release.yml) supports `v*` tags,
 `release/v*` branches and manual dispatch. Installers and `SHA256SUMS.txt` are
 published after tests and installation checks pass on both platforms.
-After committing a version update, push the matching tag (for example, `v0.0.5`),
-or enter `0.0.5` under Actions → Release installers → Run workflow.
+After committing a version update, push the matching tag (for example, `v0.0.6`),
+or enter `0.0.6` under Actions → Release installers → Run workflow.
 Use a new version for each release; published installer assets are not overwritten.
 Pushing only to `main` does not create a formal Release.
 
@@ -289,7 +285,7 @@ For Windows test builds, use [Windows preview installer](.github/workflows/windo
 App/build/test changes pushed to `main` trigger a build; manual runs are also supported.
 Download **PigChrono-Windows-Gaze-Preview** from the successful run's **Artifacts**,
 unzip it and run the `.exe` whose name contains `gaze` and the commit's short SHA.
-The preview includes the private gaze runtime and public models, expires after 14 days,
+The preview includes QtWebEngine, requires a personal key for gaze capture, expires after 14 days,
 and does not create tags or replace existing Releases.
 
 ## License
@@ -297,5 +293,4 @@ and does not create tags or replace existing Releases.
 Code: [MIT](LICENSE). Bundled Noto fonts retain their
 [original license](annot_pipeline/resources/fonts/LICENSE.Noto.txt).
 PySide6, Pillow and other dependencies remain under their respective licenses.
-GazeFollower and its public model, included in full desktop builds, retain
-CC BY-NC-SA 4.0 terms. See [installer notices](packaging/INSTALLER-NOTICES.txt).
+GazeFollower2 SDK, models and services retain their official licensing and authorization terms. See [installer notices](packaging/INSTALLER-NOTICES.txt).

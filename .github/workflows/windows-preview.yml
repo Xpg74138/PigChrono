@@ -49,7 +49,7 @@ jobs:
         run: python -m ruff format --check annot_pipeline scripts tests
       - name: Test source
         run: python -m pytest -q -p no:cacheprovider
-      - name: Build app and private gaze runtime
+      - name: Build app and QtWebEngine runtime
         run: python scripts/build_desktop.py
       - name: Package and test installed Windows app
         shell: pwsh
@@ -68,7 +68,7 @@ jobs:
               checksum = hashlib.file_digest(stream, 'sha256').hexdigest()
           (root / 'SHA256SUMS.txt').write_text(f'{checksum}  {preview.name}\n', encoding='utf-8')
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as stream:
-              stream.write(f'## Windows gaze preview\n\nDownload **PigChrono-Windows-Gaze-Preview** from this run\'s **Artifacts**, unzip it, then run `{preview.name}`. Python and public gaze models are included.\n\nThis is a preview build; existing GitHub Releases are unchanged.\n')
+              stream.write(f'## Windows gaze preview\n\nDownload **PigChrono-Windows-Gaze-Preview** from this run\'s **Artifacts**, unzip it, then run `{preview.name}`. QtWebEngine is included; GazeFollower2 requires network access and your own Project Key.\n\nThis is a preview build; existing GitHub Releases are unchanged.\n')
       - uses: actions/upload-artifact@v4
         with:
           name: PigChrono-Windows-Gaze-Preview

@@ -10,8 +10,8 @@ $root = Split-Path $PSScriptRoot -Parent
 $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
 if (!(Test-Path $compiler)) { throw 'Inno Setup compiler is missing' }
 $bundle = (Resolve-Path (Join-Path $root $BundleDir)).Path
-$backend = Join-Path $bundle 'gaze-runtime\PigChronoGaze.exe'
-if (!(Test-Path $backend)) { throw 'Bundled gaze backend is missing' }
+$webengine = Get-ChildItem -Path $bundle -Filter 'QtWebEngineProcess.exe' -Recurse
+if (!$webengine) { throw 'QtWebEngine browser runtime is missing' }
 $assets = [System.IO.Path]::GetFullPath((Join-Path $root $OutputDir))
 New-Item -ItemType Directory -Force $assets | Out-Null
 & $compiler "/DAppVersion=$Version" "/DBundleDir=$bundle" "/O$assets" (Join-Path $root 'packaging/windows.iss')
@@ -20,7 +20,7 @@ $installer = Join-Path $assets "PigChrono-$Version-Windows-x64-Setup.exe"
 if (!(Test-Path $installer)) { throw 'Installer output is missing' }
 
 # Test the installed application, not merely the unpackaged development runtime.
-# The smoke command checks real models without opening any physical camera.
+# Smoke checks QtWebEngine and local host assets without camera/auth/model requests.
 $install = Join-Path ([System.IO.Path]::GetTempPath()) ('pigchrono-installed-' + [guid]::NewGuid().ToString('N'))
 $process = Start-Process $installer -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', ('/DIR="' + $install + '"')) -Wait -PassThru
 if ($process.ExitCode -ne 0) { throw "Installation failed: $($process.ExitCode)" }

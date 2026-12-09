@@ -2,15 +2,11 @@
 
 from __future__ import annotations
 
-import base64
-import json
-import sys
+import random
 import time
 import uuid
-from pathlib import Path
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QProcess, QProcessEnvironment, QTimer
-from PySide6.QtGui import QPixmap
+from PySide6.QtCore import QEvent, QObject, QPoint, QTimer
 from PySide6.QtWidgets import QApplication, QFileDialog
 
 from annot_pipeline import __version__
@@ -22,14 +18,14 @@ from annot_pipeline.gaze_data import (
     project_sample,
     validation_result,
 )
-from annot_pipeline.gaze_runtime import bundled_backend, source_python
+from annot_pipeline.gaze_metrics import d3_metrics
 from annot_pipeline.gaze_ui import (
     GazeSetupDialog,
-    OfficialCalibrationDialog,
     TargetDialog,
     TraceReplayDialog,
     ValidationReportDialog,
 )
+from annot_pipeline.gaze_web import WebBackend, installation_check
 
 
 class GazeController(QObject):
@@ -63,7 +59,6 @@ class GazeController(QObject):
         self.last_tracking_valid = False
         self.last_quality_ui_ns = 0
         self.last_quality_issues = []
-        self.worker_path = Path(__file__).with_name("gaze_worker.py")
         self.last_revision = None
         self.timer = QTimer(self)
         self.timer.setInterval(100)
@@ -75,13 +70,6 @@ class GazeController(QObject):
         self.state = "未连接"
         self.update_controls()
 
-    def default_python(self):
-        settings = self.window._ui_settings
-        return str(settings.value("gaze_python", source_python())) if settings else source_python()
-
-    def bundled_program(self):
-        return bundled_backend()
-
     def open(self):
         if self.dialog is None:
             self.dialog = GazeSetupDialog(self)
@@ -89,6 +77,16 @@ class GazeController(QObject):
             self.dialog.threshold.valueChanged.connect(self.invalidate_validation)
             self.dialog.annotator.textEdited.connect(self.invalidate_calibration)
             self.dialog.point_count.currentIndexChanged.connect(self.invalidate_calibration)
+            for field in (
+                self.dialog.order,
+                self.dialog.method,
+                self.dialog.latency,
+                self.dialog.smoothing,
+            ):
+                field.currentIndexChanged.connect(self.invalidate_calibration)
+            self.dialog.penalty.valueChanged.connect(self.invalidate_calibration)
+            self.dialog.beta.valueChanged.connect(self.invalidate_calibration)
+            self.dialog.project_key.textEdited.connect(self.invalidate_calibration)
             self.dialog.screen_width_cm.valueChanged.connect(self.invalidate_validation)
             self.dialog.screen_height_cm.valueChanged.connect(self.invalidate_validation)
             self.dialog.eye_distance_cm.valueChanged.connect(self.invalidate_calibration)
@@ -124,11 +122,20 @@ class GazeController(QObject):
         ui = self.dialog
         ui.status.setText(self.state)
         busy = bool(self.phase or recording)
-        for field in (ui.python, ui.camera, ui.resolution, ui.screen):
+        for field in (ui.project_key, ui.screen):
             field.setEnabled(self.process is None)
         ui.annotator.setEnabled(not busy)
         ui.threshold.setEnabled(not busy)
-        ui.point_count.setEnabled(not busy)
+        for field in (
+            ui.point_count,
+            ui.order,
+            ui.method,
+            ui.latency,
+            ui.smoothing,
+            ui.penalty,
+            ui.beta,
+        ):
+            field.setEnabled(not busy)
         for field in (ui.screen_width_cm, ui.screen_height_cm, ui.eye_distance_cm):
             field.setEnabled(not busy)
         ui.report.setEnabled(bool(self.validation and self.validation.get("points")) and not busy)
@@ -155,184 +162,77 @@ class GazeController(QObject):
         if self.process is not None:
             return
         if not ui.consent.isChecked():
-            self.set_state("请先同意本机眼动采集。")
+            self.set_state("请先同意摄像头采集与官方 SDK 联网授权。")
             return
-        bundled = self.bundled_program()
-        if getattr(sys, "frozen", False) and bundled is None:
-            self.set_state("内置眼动组件缺失，请重新安装完整软件包。")
+        key = ui.project_key.text().strip()
+        if not key:
+            self.set_state("请填写自己的 GazeFollower2 Project Key（允许 127.0.0.1 域名）。")
             return
-        program = bundled or Path(ui.python.text().strip()).expanduser()
-        if not program.is_file():
-            self.set_state("请选择安装了 GazeFollower 的 Python 可执行文件。")
-            return
-        if program.stem.lower() == "pythonw":
-            self.set_state("请选择 python.exe，而不是 pythonw.exe。")
+        if not ui.annotator.text().strip():
+            self.set_state("请填写匿名标注者编号。")
             return
         self.monitor = ui.screen.currentData()
         geometry = self.monitor.geometry()
         self.screen_rect = [geometry.x(), geometry.y(), geometry.width(), geometry.height()]
         self.screen_signature = self.monitor_signature()
-        self.buffer = self.diagnostics = b""
         self.last_sequence = self.last_sample_ns = None
-        self.process = QProcess(self)
-        self.process.setProcessEnvironment(self.process_environment(bool(bundled)))
-        self.process.readyReadStandardOutput.connect(self.read_output)
-        self.process.readyReadStandardError.connect(self.read_diagnostics)
-        self.process.finished.connect(self.process_finished)
-        self.process.errorOccurred.connect(self.process_error)
-        self.process.start(
-            str(program),
-            ([] if bundled else ["-u", str(self.worker_path)])
-            + ["--camera", str(ui.camera.value()), "--resolution", ui.resolution.currentData()],
-        )
-        self.set_state("正在连接摄像头…")
+        try:
+            self.process = WebBackend(self, key, {"participant": ui.annotator.text().strip()})
+        except (ImportError, OSError, RuntimeError) as error:
+            self.fail("无法启动 GazeFollower2：" + str(error))
+            return
+        self.set_state("正在加载 GazeFollower2 并连接摄像头…")
+        self.timeout.setInterval(120000)
         self.timeout.start()
         self.timer.start()
-        if self.window._ui_settings and not bundled:
-            self.window._ui_settings.setValue("gaze_python", str(program))
-
-    def process_environment(self, bundled):
-        environment = QProcessEnvironment.systemEnvironment()
-        environment.insert("PYTHONUNBUFFERED", "1")
-        environment.insert("PYTHONUTF8", "1")
-        environment.insert("PYTHONDONTWRITEBYTECODE", "1")
-        environment.insert("PYTHONNOUSERSITE", "1")
-        environment.insert("PYGAME_HIDE_SUPPORT_PROMPT", "1")
-        environment.insert("SDL_VIDEODRIVER", "dummy")
-        environment.insert("SDL_AUDIODRIVER", "dummy")
-        environment.insert("MPLBACKEND", "Agg")
-        environment.remove("PYTHONHOME")
-        environment.remove("PYTHONPATH")
-        if getattr(sys, "frozen", False):
-            environment.remove("QT_QPA_PLATFORM_PLUGIN_PATH")
-            if environment.contains("LD_LIBRARY_PATH_ORIG"):
-                environment.insert("LD_LIBRARY_PATH", environment.value("LD_LIBRARY_PATH_ORIG"))
-            else:
-                environment.remove("LD_LIBRARY_PATH")
-        if bundled:
-            # Independent PyInstaller program: never reuse the parent bundle's
-            # internal loader state or its Python/Qt native-library directory.
-            environment.insert("PYINSTALLER_RESET_ENVIRONMENT", "1")
-        return environment
 
     def check_bundled_installation(self):
-        """Installer smoke check from the actual frozen parent; never opens camera."""
-        program = self.bundled_program()
-        if program is None:
-            raise RuntimeError("内置眼动后端缺失。")
-        process = QProcess(self)
-        process.setProcessEnvironment(self.process_environment(True))
-        process.start(str(program), ["--self-test"])
-        if not process.waitForStarted(5000) or not process.waitForFinished(120000):
-            process.kill()
-            process.waitForFinished(3000)
-            raise RuntimeError("内置眼动后端检查启动失败或超时。")
-        output = bytes(process.readAllStandardOutput()).decode("utf-8")
-        diagnostics = bytes(process.readAllStandardError()).decode("utf-8", errors="replace")
-        if process.exitStatus() != QProcess.NormalExit or process.exitCode() != 0:
-            raise RuntimeError("内置眼动后端检查失败：" + diagnostics[-1000:] + output[-1000:])
-        result = json.loads(output)
-        if (
-            not result.get("ok")
-            or not result.get("frozen")
-            or result.get("camera_opened") is not False
-            or result.get("protocol") != 5
-            or result.get("clock") != "perf_counter_ns"
-        ):
-            raise RuntimeError("内置眼动后端检查结果无效。")
-        return result
-
-    def read_diagnostics(self):
-        if self.process:
-            self.diagnostics = (self.diagnostics + bytes(self.process.readAllStandardError()))[
-                -16000:
-            ]
-
-    def process_error(self, error):
-        if error == QProcess.FailedToStart:
-            self.fail("无法启动眼动后端；请检查软件包完整性和执行权限。")
-
-    def process_finished(self, *_):
-        if self.process is not None:
-            self.fail(
-                "眼动进程已退出。" + self.diagnostics.decode("utf-8", errors="replace")[-500:]
-            )
+        return installation_check(probe_browser=True)
 
     def send(self, command, **fields):
-        if self.process and self.process.state() == QProcess.Running:
-            self.process.write((json.dumps(dict(command=command, **fields)) + "\n").encode("utf-8"))
-
-    def read_output(self):
-        if not self.process:
-            return
-        self.buffer += bytes(self.process.readAllStandardOutput())
-        if len(self.buffer) > 2 * 1024 * 1024:
-            self.fail("眼动通信缓冲区异常。")
-            return
-        while b"\n" in self.buffer and self.process is not None:
-            line, self.buffer = self.buffer.split(b"\n", 1)
-            try:
-                self.message(json.loads(line))
-            except (ValueError, TypeError, KeyError, OSError) as exc:
-                self.fail("眼动记录失败：" + str(exc))
-                return
+        if self.process is not None:
+            self.process.send(command, **fields)
 
     def message(self, message):
         kind = message["type"]
         if kind == "ready":
-            if message.get("protocol") != 5 or message.get("clock") != "perf_counter_ns":
-                raise ValueError("眼动协议或计时时钟不一致，请重新构建或安装完整眼动组件。")
+            if message.get("backend") != "GazeFollower2":
+                raise ValueError("不支持的眼动后端；本版本只使用 GazeFollower2。")
             self.backend = message
             self.ready = True
             self.timeout.stop()
-            if self.dialog:
-                self.dialog.quality.setText(
-                    f"实际画面 · {message.get('camera_width', '?'):g}×"
-                    f"{message.get('camera_height', '?'):g} · 请保持正面光照和头部稳定"
-                    if isinstance(message.get("camera_width"), (int, float))
-                    else "采样质量 · 等待摄像头画面"
-                )
-            self.set_state("已连接 · 请开始校准")
+            self.set_state("GazeFollower2 已连接 · 请开始校准")
         elif kind == "error":
             self.fail(message["message"])
-        elif kind == "preview" and self.dialog and self.dialog.isVisible():
-            pixmap = QPixmap()
-            pixmap.loadFromData(base64.b64decode(message["jpeg"]))
-            self.dialog.preview.setPixmap(pixmap)
+        elif kind == "cancelled":
+            self.disconnect_camera()
         elif kind == "calibrated" and self.phase == "calibration":
             self.phase = None
             if self.target_dialog:
                 self.target_dialog.accept()
             self.target_dialog = None
-            self.send("preview", enabled=True)
             self.calibrated = bool(message["ok"])
             self.backend["calibration"] = message
-            error = message.get("training_error_normalized")
             if self.dialog:
                 self.dialog.metrics.setText(
-                    f"官方 SVR · 训练拟合误差 {error:.4f}（归一坐标，非独立验证）"
-                    if error is not None
-                    else "官方 SVR · 拟合失败"
+                    f"GazeFollower2 · λ={message.get('penalty_applied', '?')} · 请进行独立验证"
                 )
             self.set_state(
                 "官方校准完成 · 请进行独立验证"
                 if self.calibrated
                 else "官方校准失败 · 请重新开始校准"
             )
-        elif kind == "calibration_state" and self.phase == "calibration" and self.target_dialog:
-            self.target_dialog.show_state(message)
         elif kind == "sample":
             self.sample(message)
         elif kind == "diagnostics":
-            values = {key: value for key, value in message.items() if key != "type"}
-            self.backend["diagnostics"] = values
+            self.backend["diagnostics"] = {k: v for k, v in message.items() if k != "type"}
+            self.log_event("tracking_diagnostics", **self.backend["diagnostics"])
+            if not message.get("face_detected"):
+                self.last_tracking_valid = False
             if self.dialog:
                 self.dialog.camera_metrics.setText(
-                    f"读帧 {values['camera_read_hz']:.1f} Hz · "
-                    f"推理 {values['inference_hz']:.1f} Hz · "
-                    f"读取后耗时 {values['sample_age_ms']:.0f} ms"
+                    "✓ 检测到人脸" if message.get("face_detected") else "未检测到人脸"
                 )
-            self.log_event("camera_diagnostics", **values)
 
     def monitor_signature(self):
         if self.monitor is None:
@@ -366,37 +266,41 @@ class GazeController(QObject):
         self.dialog.metrics.clear()
         self.phase = mode
         self.validation_ending = self.validation_deadline = None
-        self.send("preview", enabled=False)
         self.validation_samples, self.validation_windows = [], []
         if mode == "calibration":
             self.calibrated = False
-            target = QPixmap()
-            target.loadFromData(base64.b64decode(self.backend.get("calibration_target_png", "")))
-            self.target_dialog = OfficialCalibrationDialog(
-                self.monitor, self.window, target_image=target
-            )
-            self.target_dialog.started.connect(
-                lambda: self.send(
-                    "begin_calibration",
-                    point_count=self.dialog.point_count.currentData(),
-                    screen_size=self.screen_rect[2:],
-                )
-            )
+            if self.process is None:
+                self.phase = None
+                self.set_state("请先连接 GazeFollower2。")
+                return
+            self.process.show()
+            self.send("begin_calibration", settings=self.dialog.calibration_settings())
+            self.set_state("GazeFollower2 官方校准进行中…")
+            return
         elif not self.calibrated:
             self.phase = None
-            self.send("preview", enabled=True)
             return
-        else:
-            self.target_dialog = TargetDialog(self.monitor, "validation", self.window)
-            self.target_dialog.pointPresented.connect(self.target_presented)
-            self.target_dialog.pointClosed.connect(self.target_closed)
-            self.target_dialog.completed.connect(self.targets_completed)
+        self.target_dialog = TargetDialog(
+            self.monitor,
+            "validation",
+            self.window,
+            points=[
+                (
+                    0.12 + 0.76 * random.SystemRandom().random(),
+                    0.12 + 0.76 * random.SystemRandom().random(),
+                )
+                for _ in range(13)
+            ],
+        )
+        self.target_dialog.pointPresented.connect(self.target_presented)
+        self.target_dialog.pointClosed.connect(self.target_closed)
+        self.target_dialog.completed.connect(self.targets_completed)
         self.target_dialog.rejected.connect(self.targets_cancelled)
         self.target_dialog.showFullScreen()
         self.set_state(
             f"正在 {self.dialog.point_count.currentData()} 点校准…"
             if mode == "calibration"
-            else "正在独立五点验证…"
+            else "正在独立 13 点验证…"
         )
 
     def target_presented(self, target):
@@ -420,10 +324,10 @@ class GazeController(QObject):
 
     def targets_cancelled(self):
         if self.phase == "calibration":
-            self.send("abort_calibration")
+            self.disconnect_camera()
+            return
         self.phase = None
         self.validation_ending = self.validation_deadline = None
-        self.send("preview", enabled=True)
         self.set_state("已取消；需完成校准和验证后记录。")
 
     def finish_validation(self):
@@ -442,13 +346,21 @@ class GazeController(QObject):
             and self.last_capture_ns >= self.validation_ending
         )
         self.validation["calibration"] = self.backend.get("calibration", {})
+        physical = self.validation["physical_geometry"]
+        if physical:
+            for point in self.validation["points"]:
+                point["d3"] = d3_metrics(
+                    [s for s in self.validation_samples if s["point"] == point["index"]],
+                    point["target"],
+                    physical,
+                    self.screen_rect[2:],
+                )
         self.validation["camera_resolution"] = [
             self.backend.get("camera_width"),
             self.backend.get("camera_height"),
         ]
         self.phase = None
         self.validation_ending = self.validation_deadline = None
-        self.send("preview", enabled=True)
         result = self.validation
         med, p95 = result["median_error_percent"], result["p95_error_percent"]
         self.dialog.metrics.setText(
@@ -651,6 +563,9 @@ class GazeController(QObject):
             frame_names_sha256=digest([p.name for p in w.frames]),
             frame_count=len(w.frames),
             fps=w.fps(),
+            timestamp_source=self.backend.get(
+                "timestamp_source", "sdk_inference_started_perf_clock"
+            ),
             annotator=self.dialog.annotator.text().strip(),
             backend=self.backend,
             screen=self.screen_signature,
@@ -669,8 +584,6 @@ class GazeController(QObject):
         self.paused, self.closing_ns, self.last_revision = False, None, None
         self.record_windows = [[now, None]]
         self.dialog.hide()
-        self.dialog.preview.setText("记录中 · 预览关闭")
-        self.send("preview", enabled=False)
         self.log_event("record_start")
         self.revision()
         if self.session is None:
@@ -723,7 +636,6 @@ class GazeController(QObject):
         except OSError as exc:
             self.set_state("保存失败，请保留记录目录：" + str(exc))
         self.closing_ns = None
-        self.send("preview", enabled=True)
 
     def poll(self):
         if (
@@ -771,14 +683,7 @@ class GazeController(QObject):
         self.finish_session("camera_disconnected")
         process, self.process = self.process, None
         if process is not None:
-            process.blockSignals(True)
-            if process.state() != QProcess.NotRunning:
-                process.write(b'{"command":"stop"}\n')
-                process.closeWriteChannel()
-                if not process.waitForFinished(1000):
-                    process.kill()
-                    process.waitForFinished(1000)
-            process.deleteLater()
+            process.close()
         if self.target_dialog is not None:
             self.target_dialog.reject()
             self.target_dialog = None
@@ -786,9 +691,8 @@ class GazeController(QObject):
         self.validation = self.phase = None
         self.validation_ending = self.validation_deadline = None
         if self.dialog:
-            self.dialog.preview.setText("摄像头未启用")
             self.dialog.quality.setText("采样质量 · 未连接")
-            self.dialog.camera_metrics.setText("读帧 / 推理速率 · 未连接")
+            self.dialog.camera_metrics.setText("GazeFollower2 · 未连接")
         self.last_quality_issues = []
         self.set_state("未连接")
 

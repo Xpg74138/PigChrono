@@ -24,8 +24,8 @@ PigChrono 是基于实例分割（SEG）的猪只姿态与行为时序标注工�
 
 从 [GitHub Releases](https://github.com/Xpg74138/PigChrono/releases) 下载安装包：
 
-- Windows 10/11 x64：运行 `PigChrono-0.0.5-Windows-x64-Setup.exe`。
-- Ubuntu 22.04/24.04 amd64：运行 `sudo apt install ./pigchrono_0.0.5_amd64.deb`。
+- Windows 10/11 x64：运行 `PigChrono-0.0.6-Windows-x64-Setup.exe`。
+- Ubuntu 22.04/24.04 amd64：运行 `sudo apt install ./pigchrono_0.0.6_amd64.deb`。
 
 安装后从应用菜单打开 PigChrono。安装包不要求另装 Python；Windows 版本暂未进行代码签名。
 校验值与版本说明一并放在 Releases 中。
@@ -77,16 +77,14 @@ pigchrono --clip-dir workspace/demo/frames
 
 ## 眼动采集（可选）
 
-完整桌面构建内置眼动运行环境和模型，无需另装 Python 或下载权重。
-点击顶部“眼动”或按 `Ctrl+Shift+G`，完成 13 点校准（可选 9 点）和独立五点验证后开始记录。
-默认 480p（可选 720p / 1080p），显示实际分辨率及读帧、推理速率。
-校准直接使用官方 GazeFollower Python 控制器、SVR 和滤波器；按空格开始后自动切换点位。
-“查看验证点位”显示独立验证的各点偏差。
-眼动数据与当前显示帧、主体、标签和标注版本关联，
-支持独立画布回放。摄像头需明确同意后启用，默认不保存人脸视频。
+眼动采集使用官方 GazeFollower2 WebSDK 2.4.0，安装包内置 QtWebEngine。
+点击“眼动”或按 `Ctrl+Shift+G`，填写自己的 Project Key、匿名编号和屏幕参数。
+默认 13 点随机顺序、自动采样、λ=30、78 ms 补偿及一欧元滤波 β=0.005；
+独立验证使用 13 个随机点，轨迹关联当前帧、主体、标签和标注版本，可独立回放。
 
-源码开发配置、数据格式、质量门限和第三方授权见 [眼动采集指南](docs/gaze.md)。
-眼动组件遵循 GazeFollower 的 CC BY-NC-SA 4.0 授权，使用前请确认非商业用途等条件。
+采集需联网与官方项目授权，校准可能消耗项目额度；不内置演示密钥，密钥仅在内存中使用。
+不保存人脸视频。人工标注与已有轨迹回放无需密钥。
+详见[眼动采集指南](docs/gaze.md)及[第三方声明](packaging/INSTALLER-NOTICES.txt)。
 
 ## 输入要求
 
@@ -288,27 +286,26 @@ python scripts/build_desktop.py
 ```
 
 默认产物在 `build/desktop/`：Windows 的 `dist/PigChrono/` 是完整运行目录，
-安装程序再用 Inno Setup 编译 `packaging/windows.iss`；Ubuntu 产物为 `pigchrono_0.0.5_amd64.deb`。
-构建脚本自动创建隔离的眼动构建环境，安装 [固定依赖](packaging/gaze-requirements.txt)，
-将独立可执行后端放入 `dist/PigChrono/gaze-runtime/`，不携带构建用虚拟环境。
-首次构建需要联网；安装后的采集与回放不联网。构建及安装检查会运行不打开摄像头的模型推理自检。
+安装程序再用 Inno Setup 编译 `packaging/windows.iss`；Ubuntu 产物为 `pigchrono_0.0.6_amd64.deb`。
+安装包包含 QtWebEngine、QtWebChannel 和本机桥接页面，不再构建独立 Python 眼动环境。
+安装自检不访问摄像头或授权服务；真实眼动采集仍需联网与个人 Project Key。
 
 [发布工作流](.github/workflows/release.yml) 支持 `v*` 标签、`release/v*` 分支和手动触发，
 完成双平台测试与安装检查后发布安装包及 `SHA256SUMS.txt`。
-提交版本更新后，推送对应标签（如 `v0.0.5`），
-或在 Actions → Release installers → Run workflow 中输入 `0.0.5`。
+提交版本更新后，推送对应标签（如 `v0.0.6`），
+或在 Actions → Release installers → Run workflow 中输入 `0.0.6`。
 每次发布使用新的版本号；已发布版本的安装包不会被覆盖。
 仅推送 `main` 不会创建正式 Release。
 
 Windows 测试构建使用 [Windows preview installer](.github/workflows/windows-preview.yml)。
 推送应用、打包或测试代码到 `main` 会自动构建，也可在 Actions 中手动运行。
 构建成功后，在该次运行的 **Artifacts** 下载 `PigChrono-Windows-Gaze-Preview`，
-解压后运行文件名含 `gaze` 和提交短哈希的 `.exe`。测试构建包含眼动环境和公开模型，
+解压后运行文件名含 `gaze` 和提交短哈希的 `.exe`。测试构建包含 QtWebEngine，眼动采集需自己的项目密钥，
 不创建标签或替换已发布的 Release；产物保留 14 天。
 
 ## 许可
 
 代码采用 [MIT License](LICENSE)。Noto 字体使用其[原始许可证](annot_pipeline/resources/fonts/LICENSE.Noto.txt)，
 PySide6、Pillow 等依赖遵守各自许可证。
-随完整桌面构建分发的 GazeFollower 眼动组件及公开模型遵循 CC BY-NC-SA 4.0，
+GazeFollower2 SDK、模型与授权服务遵循其官方许可，不包含在本项目 MIT 授权范围内，
 第三方声明见 [INSTALLER-NOTICES.txt](packaging/INSTALLER-NOTICES.txt)。

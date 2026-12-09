@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Build a native Qt runtime folder, then optionally package a Debian archive.
 
-Run on the target OS. An isolated gaze build environment is created automatically;
-only its frozen runtime is shipped. --dry-run never writes or installs anything.
+Run on the target OS. QtWebEngine hosts GazeFollower2; no separate Python gaze
+runtime or model environment is built. --dry-run never writes or installs anything.
 """
 
 from __future__ import annotations
@@ -21,8 +21,6 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from scripts import build_gaze
-
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
 
@@ -36,6 +34,10 @@ def build_command(output: Path) -> list[str]:
         "--clean",
         "--onedir",
         "--windowed",
+        "--hidden-import",
+        "PySide6.QtWebEngineWidgets",
+        "--hidden-import",
+        "PySide6.QtWebChannel",
         "--name",
         "PigChrono",
         "--paths",
@@ -139,7 +141,7 @@ def make_deb(bundle: Path, destination: Path, version: str):
             "libxkbcommon-x11-0, libxcb-cursor0, libxcb-xinerama0, libxcb-icccm4, "
             "libxcb-image0, libxcb-keysyms1, libxcb-render-util0, libxcb-shape0, "
             "libxcb-xfixes0, libxcb-randr0, libfontconfig1, libfreetype6, "
-            "libdbus-1-3, libwayland-client0, libportaudio2\n"
+            "libdbus-1-3, libwayland-client0\n"
             "Description: SEG-based posture and relation annotation workbench\n"
         )
         # Generated package metadata, not source/configuration editing.
@@ -155,11 +157,6 @@ def main(argv=None):
     parser.add_argument("--deb", action="store_true")
     parser.add_argument("--version", default=VERSION)
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument(
-        "--gaze-python",
-        type=Path,
-        help="Reuse an existing gaze build environment instead of creating one",
-    )
     args = parser.parse_args(argv)
     if args.version != VERSION:
         parser.error("--version 必须与 pyproject.toml 的版本一致。")
@@ -173,9 +170,10 @@ def main(argv=None):
                 "platform": sys.platform,
                 "command": command,
                 "gaze": {
-                    "requirements": str(build_gaze.REQUIREMENTS),
-                    "environment": str(args.gaze_python or output / "gaze/env"),
-                    "destination": str(output / "dist/PigChrono/gaze-runtime"),
+                    "backend": "GazeFollower2",
+                    "sdk_version": "2.4.0",
+                    "runtime": "QtWebEngine",
+                    "authorization_required": True,
                 },
                 "deb": str(output / f"pigchrono_{args.version}_amd64.deb") if args.deb else None,
             },
@@ -192,16 +190,13 @@ def main(argv=None):
         parser.error("输出目录非空且不是本工具创建的构建目录；请选择新的空目录。")
     output.mkdir(parents=True, exist_ok=True)
     marker.write_text("PigChrono generated build artifacts\n", encoding="utf-8")
-    gaze_bundle = build_gaze.build(output / "gaze", args.gaze_python)
     if sys.platform == "win32":
         windows_icon(output / "app.ico")
         windows_version_info(output / "version-info.txt", args.version)
     subprocess.run(command, check=True, cwd=ROOT)
     bundle = output / "dist/PigChrono"
-    shutil.copytree(gaze_bundle, bundle / "gaze-runtime", symlinks=True)
     shutil.copytree(ROOT / "packaging/licenses", bundle / "licenses", dirs_exist_ok=True)
     (bundle / "licenses/Python-COPYRIGHT.txt").write_text(sys.copyright + "\n", encoding="utf-8")
-    build_gaze.smoke_runtime(bundle / "gaze-runtime" / build_gaze.runtime_name())
     if args.deb:
         make_deb(bundle, output / f"pigchrono_{args.version}_amd64.deb", args.version)
     print(f"Runtime folder: {bundle}")

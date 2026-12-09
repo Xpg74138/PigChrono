@@ -47,7 +47,14 @@ def smoke_desktop(program: Path) -> dict:
                 "--clip-dir",
                 str(frames),
             ],
-            env={**os.environ, "QT_QPA_PLATFORM": "offscreen"},
+            env={
+                **os.environ,
+                "QT_QPA_PLATFORM": "offscreen",
+                # Synthetic install probe checks JavaScript/WASM, not GPU/model
+                # performance. Never change production sandbox/graphics flags.
+                "QTWEBENGINE_CHROMIUM_FLAGS": os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
+                + " --disable-gpu --disable-dev-shm-usage",
+            },
             text=True,
             capture_output=True,
             timeout=150,
@@ -70,9 +77,6 @@ def main(argv=None):
     parser.add_argument("--program", required=True, type=Path)
     args = parser.parse_args(argv)
     print(json.dumps(smoke_desktop(args.program), ensure_ascii=False))
-    from scripts.build_gaze import runtime_name, smoke_runtime
-
-    smoke_runtime(args.program.resolve().parent / "gaze-runtime" / runtime_name())
 
 
 if __name__ == "__main__":

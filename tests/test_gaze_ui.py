@@ -3,7 +3,7 @@ import sys
 import time
 
 import pytest
-from PySide6.QtCore import QPoint, QProcess, Qt, QTimer
+from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QScrollArea
 from test_workbench import app as app
@@ -11,21 +11,32 @@ from test_workbench import window as window
 
 from annot_pipeline.gaze_data import VALIDATION_POINTS, digest, validation_result
 from annot_pipeline.gaze_ui import (
-    OfficialCalibrationDialog,
     TargetDialog,
     TraceReplayDialog,
     ValidationReportDialog,
 )
 
 
+class FakeWebBackend:
+    def __init__(self, controller, key, settings):
+        self.controller, self.key, self.settings = controller, key, settings
+        self.commands, self.closed, self.shown = [], False, 0
+
+    def send(self, command, **fields):
+        self.commands.append((command, fields))
+
+    def show(self):
+        self.shown += 1
+
+    def close(self):
+        self.closed = True
+
+
 @pytest.fixture(autouse=True)
-def never_use_a_local_bundled_camera_during_tests(monkeypatch):
+def never_open_real_camera_or_network(monkeypatch):
     from annot_pipeline import gaze_integration
 
-    monkeypatch.setattr(gaze_integration, "bundled_backend", lambda: None)
-    # Windows Python 3.11/3.12 can return one GetTickCount64 tick for several
-    # adjacent GUI actions. Keep that legacy clock coarse even on Linux tests.
-    monkeypatch.setattr(time, "monotonic_ns", lambda: 1_000_000_000)
+    monkeypatch.setattr(gaze_integration, "WebBackend", FakeWebBackend)
 
 
 def prepare(window):
@@ -168,60 +179,52 @@ def test_geometry_change_invalidates_old_mapping_until_next_paint(window, app):
     ]
 
 
-def test_calibration_escape_cancels_without_annotation_shortcuts(window, app):
-    gaze = prepare(window)
-    gaze.start_targets("calibration")
-    app.processEvents()
-    dialog = gaze.target_dialog
-    assert isinstance(dialog, OfficialCalibrationDialog) and not dialog.running
-    QTest.keyClick(dialog, Qt.Key_Space)
-    assert not window.play_timer.isActive()
-    QTest.keyClick(dialog, Qt.Key_Escape)
-    app.processEvents()
-    assert gaze.phase is None and not dialog.isVisible()
-    assert not window.paths()["annotations"].exists()
+def test_websdk_requires_personal_key_before_initializing_any_browser(window):
+    gaze = window.gaze
+    gaze.open()
+    gaze.dialog.consent.setChecked(True)
+    gaze.dialog.annotator.setText("A01")
+    gaze.connect_camera()
+    assert gaze.process is None and "Project Key" in gaze.state
+    assert gaze.dialog.project_key.echoMode() == gaze.dialog.project_key.EchoMode.Password
 
 
-def test_calibration_ui_only_displays_sdk_states_and_space_starts_once(window, app):
+def test_websdk_connects_only_after_consent_and_forwards_private_key_in_memory(window):
     gaze = prepare(window)
-    commands = []
-    gaze.send = lambda command, **fields: commands.append((command, fields))
+    gaze.dialog.project_key.setText("test-key-not-a-real-credential")
+    gaze.connect_camera()
+    process = gaze.process
+    assert isinstance(process, FakeWebBackend)
+    gaze.message(dict(type="ready", backend="GazeFollower2"))
+    assert gaze.ready
     gaze.start_targets("calibration")
-    app.processEvents()
-    dialog = gaze.target_dialog
-    assert not dialog.running
-    assert not any(command == "begin_calibration" for command, _ in commands)
-    QTest.keyClick(dialog, Qt.Key_Space)
-    QTest.keyClick(dialog, Qt.Key_Space)
-    assert [command for command, _ in commands].count("begin_calibration") == 1
-    state = dict(
-        type="calibration_state",
-        xy=[0.2, 0.8],
-        index=2,
-        point_count=13,
-        accepted=20,
-        required=45,
-        progress=44,
-        collecting=True,
+    assert process.shown == 1
+    settings = process.commands[-1][1]["settings"]
+    assert settings == dict(
+        mode="13-point",
+        order="random",
+        method="auto",
+        penalty=30,
+        latency=78,
+        smoothing=True,
+        beta=0.005,
     )
-    gaze.message(state)
-    app.processEvents()
-    assert dialog.sdk_state == state
-    assert not dialog.findChildren(QTimer)
-    QTest.keyClick(dialog, Qt.Key_Space)
-    assert dialog.sdk_state == state  # GUI cannot advance the SDK's points.
-    gaze.message(dict(type="calibrated", ok=True, training_error_normalized=0.02))
-    assert gaze.calibrated and gaze.phase is None and not dialog.isVisible()
-    assert "官方 SVR" in gaze.dialog.metrics.text()
-    assert not any(command in ("target", "target_end", "fit") for command, _ in commands)
+    gaze.message(dict(type="calibrated", ok=True, penalty_applied=30))
+    assert gaze.calibrated and gaze.phase is None
+    assert "λ=30" in gaze.dialog.metrics.text()
+    gaze.disconnect_camera()
+    assert process.closed and gaze.process is None
 
 
-def test_tracking_warnings_visible_without_custom_sampling_rules(window, app):
+def test_websdk_parameters_invalidate_previous_validation(window):
     gaze = prepare(window)
-    assert gaze.dialog.resolution.currentData() == "640x480"
-    assert not hasattr(gaze.dialog, "confirmation")
-    gaze.start_targets("calibration")
-    app.processEvents()
+    gaze.dialog.penalty.setValue(15)
+    assert not gaze.calibrated and gaze.validation is None
+    assert not hasattr(gaze.dialog, "python") and not hasattr(gaze.dialog, "resolution")
+
+
+def test_tracking_warnings_visible_in_setup(window):
+    gaze = prepare(window)
     gaze.sample(
         dict(
             sequence=1,
@@ -232,37 +235,6 @@ def test_tracking_warnings_visible_without_custom_sampling_rules(window, app):
         )
     )
     assert "追踪失败" in gaze.dialog.quality.text()
-    assert "追踪失败" in gaze.target_dialog.quality_hint
-    gaze.target_dialog.reject()
-
-
-def test_resolution_is_locked_while_camera_process_is_connected(window):
-    gaze = prepare(window)
-    gaze.process = object()
-    gaze.update_controls()
-    assert not gaze.dialog.resolution.isEnabled()
-    gaze.process = None
-    gaze.update_controls()
-    assert gaze.dialog.resolution.isEnabled()
-
-
-def test_camera_diagnostics_show_distinct_rates_and_do_not_claim_hardware_latency(window):
-    gaze = prepare(window)
-    gaze.message(
-        dict(
-            type="diagnostics",
-            camera_read_hz=30.0,
-            inference_hz=20.0,
-            sample_age_ms=55.0,
-            queue_ms=5.0,
-            processing_ms=50.0,
-            preview_hz_limit=10,
-        )
-    )
-    assert "读帧 30.0" in gaze.dialog.camera_metrics.text()
-    assert "推理 20.0" in gaze.dialog.camera_metrics.text()
-    assert "55 ms" in gaze.dialog.camera_metrics.text()
-    assert "不含" in gaze.dialog.camera_metrics.toolTip()
 
 
 def test_small_setup_keeps_action_buttons_visible_and_settings_scrollable(window, app):
@@ -278,23 +250,20 @@ def test_small_setup_keeps_action_buttons_visible_and_settings_scrollable(window
     assert scroll.verticalScrollBar().value() > 0
 
 
-def test_official_target_matches_sdk_monitor_coordinates_despite_window_offsets(window, app):
-    dialog = OfficialCalibrationDialog(window.screen(), window)
-    rect = window.screen().geometry()
-    dialog.setGeometry(rect.x() + 50, rect.y() + 50, rect.width() // 2, rect.height() // 2)
-    dialog.show()
-    dialog.show_state(dict(xy=[0.7, 0.3]))
-    app.processEvents()
-    actual = dialog.mapToGlobal(dialog.center().toPoint())
-    assert actual.x() == rect.x() + round(0.7 * rect.width())
-    assert actual.y() == rect.y() + round(0.3 * rect.height())
-    dialog.reject()
+def test_validation_uses_13_random_targets_inside_official_margins(window, app):
+    gaze = prepare(window)
+    gaze.start_targets("validation")
+    assert len(gaze.target_dialog.points) == 13
+    assert all(0.12 <= axis <= 0.88 for point in gaze.target_dialog.points for axis in point)
+    gaze.target_dialog.reject()
 
 
 def test_late_calibration_result_after_cancel_is_ignored(window, app):
     gaze = prepare(window)
+    gaze.dialog.project_key.setText("test-key")
+    gaze.connect_camera()
     gaze.start_targets("calibration")
-    gaze.target_dialog.reject()
+    gaze.disconnect_camera()
     gaze.message(dict(type="calibrated", ok=True))
     assert gaze.phase is None and not gaze.calibrated
 
@@ -367,7 +336,8 @@ def test_validation_report_shows_all_points_without_changing_gate_or_annotations
 
 def test_physical_inputs_are_optional_and_partial_values_stop_calibration(window):
     gaze = prepare(window)
-    assert gaze.dialog.physical_geometry() is None
+    assert gaze.dialog.physical_geometry() == dict(width_cm=34.5, height_cm=19.4, distance_cm=60)
+    gaze.dialog.clear_physical_geometry()
     gaze.dialog.screen_width_cm.setValue(48)
     gaze.start_targets("calibration")
     assert gaze.phase is None and "完整填写" in gaze.state
@@ -453,146 +423,34 @@ def test_process_protocol_error_does_not_break_manual_annotation(window):
     assert len(window.events) == 1
 
 
-@pytest.mark.parametrize(
-    "protocol,clock",
-    [
-        (1, "monotonic_ns"),
-        (2, "perf_counter_ns"),
-        (3, "perf_counter_ns"),
-        (4, "perf_counter_ns"),
-        (5, None),
-    ],
-)
-def test_main_rejects_old_or_mismatched_clock_domain(window, protocol, clock):
-    with pytest.raises(ValueError, match="计时时钟"):
-        window.gaze.message({"type": "ready", "protocol": protocol, "clock": clock})
-    assert not window.gaze.ready and window.gaze.session is None
+def test_python_gazefollower_handshake_is_rejected(window):
+    with pytest.raises(ValueError, match="只使用 GazeFollower2"):
+        window.gaze.message(dict(type="ready", backend="GazeFollower", protocol=5))
 
 
-def test_external_process_handshake_and_shutdown_without_camera(window, app, tmp_path):
-    worker = tmp_path / "fake_worker.py"
-    worker.write_text(
-        "import json,sys\n"
-        "print(json.dumps({'type':'ready','protocol':5,'clock':'perf_counter_ns',"
-        "'backend':'test'}), flush=True)\n"
-        "for line in sys.stdin:\n"
-        "    command=json.loads(line)['command']\n"
-        "    if command == 'stop': break\n"
-        "    if command == 'begin_calibration':\n"
-        "        print(json.dumps({'type':'calibrated','ok':True}), flush=True)\n",
-        encoding="utf-8",
-    )
-    gaze = window.gaze
-    gaze.open()
-    gaze.dialog.python.setText(sys.executable)
-    gaze.worker_path = worker
-    gaze.dialog.consent.setChecked(True)
-    gaze.connect_camera()
-    for _ in range(300):
-        QTest.qWait(10)
-        if gaze.ready:
-            break
-    assert gaze.ready and gaze.process is not None
-    gaze.phase = "calibration"
-    gaze.send("begin_calibration")
-    for _ in range(100):
-        QTest.qWait(10)
-        if gaze.calibrated:
-            break
-    assert gaze.calibrated
-    process = gaze.process
-    gaze.disconnect_camera()
-    assert gaze.process is None and process.state() == QProcess.NotRunning
-
-
-def test_failed_python_launch_does_not_leave_camera_controls_locked(window, app, tmp_path):
-    gaze = window.gaze
-    gaze.open()
-    path = tmp_path / "not_executable.txt"
-    path.write_text("not an executable")
-    gaze.dialog.python.setText(str(path))
-    gaze.dialog.consent.setChecked(True)
-    gaze.connect_camera()
-    for _ in range(100):
-        QTest.qWait(10)
-        if gaze.process is None:
-            break
-    assert gaze.process is None and gaze.dialog.connect_button.isEnabled()
-
-
-def test_bundled_runtime_hides_python_and_ignores_stale_settings(window, monkeypatch, tmp_path):
-    program = tmp_path / "PigChronoGaze"
-    monkeypatch.setattr(window.gaze, "bundled_program", lambda: program)
-    gaze = window.gaze
-    gaze.open()
-    assert gaze.dialog.python.isHidden()
-    assert gaze.dialog.runtime.text() == "内置眼动后端"
-    gaze.dialog.python.setText("/stale/developer/python")
-    gaze.dialog.consent.setChecked(True)
-    launches = []
-    monkeypatch.setattr(QProcess, "start", lambda self, *args: launches.append(args))
-    program.write_text("placeholder")
-    gaze.connect_camera()
-    assert launches == [(str(program), ["--camera", "0", "--resolution", "640x480"])]
-    environment = gaze.process.processEnvironment()
-    assert environment.value("PYINSTALLER_RESET_ENVIRONMENT") == "1"
-    assert not environment.contains("PYTHONHOME") and not environment.contains("PYTHONPATH")
-    gaze.disconnect_camera()
-
-
-def test_installed_app_does_not_fall_back_to_external_python(window, monkeypatch):
-    monkeypatch.setattr(sys, "frozen", True, raising=False)
-    monkeypatch.setattr(window.gaze, "bundled_program", lambda: None)
-    gaze = window.gaze
-    gaze.open()
-    gaze.dialog.python.setText(sys.executable)
-    gaze.dialog.consent.setChecked(True)
-    gaze.connect_camera()
-    assert gaze.process is None and "组件缺失" in gaze.state
-    assert gaze.dialog.python.isHidden()
-
-
-def test_installation_probe_uses_same_private_process_environment(window, monkeypatch, tmp_path):
+def test_web_initialization_failure_leaves_manual_annotation_available(window, monkeypatch):
     from annot_pipeline import gaze_integration
 
-    result = {
-        "ok": True,
-        "frozen": True,
-        "camera_opened": False,
-        "protocol": 5,
-        "clock": "perf_counter_ns",
-    }
-    calls = []
+    gaze = prepare(window)
+    gaze.dialog.project_key.setText("test-key")
 
-    class Probe(QProcess):
-        def start(self, program, args):
-            calls.append((program, args, self.processEnvironment()))
+    def fail(*args):
+        raise RuntimeError("fake QtWebEngine failure")
 
-        def waitForStarted(self, *_):
-            return True
+    monkeypatch.setattr(gaze_integration, "WebBackend", fail)
+    gaze.connect_camera()
+    assert gaze.process is None and not gaze.ready
+    assert "fake QtWebEngine failure" in gaze.state
+    window.assign_label("standing")
+    assert window.mark_start() and window.mark_end()
 
-        def waitForFinished(self, *_):
-            return True
 
-        def exitStatus(self):
-            return QProcess.NormalExit
-
-        def exitCode(self):
-            return 0
-
-        def readAllStandardOutput(self):
-            return json.dumps(result).encode()
-
-        def readAllStandardError(self):
-            return b""
-
-    monkeypatch.setattr(gaze_integration, "QProcess", Probe)
-    program = tmp_path / "PigChronoGaze"
-    monkeypatch.setattr(window.gaze, "bundled_program", lambda: program)
-    assert window.gaze.check_bundled_installation() == result
-    assert calls[0][:2] == (str(program), ["--self-test"])
-    assert calls[0][2].value("PYINSTALLER_RESET_ENVIRONMENT") == "1"
-    result["camera_opened"] = True
-    with pytest.raises(RuntimeError, match="无效"):
-        window.gaze.check_bundled_installation()
-    assert window.gaze.process is None
+def test_project_key_is_never_written_into_recording_metadata(window):
+    gaze = prepare(window)
+    secret = "test-private-key"
+    gaze.dialog.project_key.setText(secret)
+    gaze.start_recording()
+    session = gaze.session
+    gaze.finish_session("test", tail_complete=True)
+    assert secret not in (session.path / "session.json").read_text()
+    assert secret not in (session.path / "events.jsonl").read_text()

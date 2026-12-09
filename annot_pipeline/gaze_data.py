@@ -81,8 +81,8 @@ def validation_result(
         physical_geometry = {key: float(physical_geometry[key]) for key in keys}
     physical_errors, angle_errors = [], []
     errors, counts, total, points = [], [], 0, []
-    for index, target in enumerate(VALIDATION_POINTS):
-        target = (targets or {}).get(index, target)
+    point_targets = sorted(targets.items()) if targets is not None else enumerate(VALIDATION_POINTS)
+    for index, target in point_targets:
         group = [s for s in samples if s.get("point") == index]
         total += len(group)
         valid = [p for s in group if (p := xy(s.get("screen_norm_xy"))) and s.get("valid")]
@@ -231,7 +231,7 @@ class GazeSession:
             created_utc=datetime.now(UTC).isoformat(),
             state="recording",
             face_video_saved=False,
-            timestamp_source="software_capture_perf_counter_ns",
+            timestamp_source=metadata.get("timestamp_source", "software_capture_perf_counter_ns"),
             timestamp_clock={
                 "api": "perf_counter_ns",
                 "implementation": time.get_clock_info("perf_counter").implementation,

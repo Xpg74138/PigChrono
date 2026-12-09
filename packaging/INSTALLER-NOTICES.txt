@@ -1,43 +1,27 @@
 PigChrono — application and third-party components
 
-PigChrono application source and gaze adapter: MIT; see licenses/LICENSE in the
-application runtime. This does not relicense third-party components or models.
+PigChrono source and GazeFollower2 desktop adapter: MIT. This does not relicense
+third-party libraries, SDK services or models.
 
-The optional gaze component included in this installer contains GazeFollower
-1.1.1 and the publicly distributed 7M MGazeNet model, by Gancheng Zhu and the
-GazeFollower contributors. Source revision:
-https://github.com/GanchengZhu/GazeFollower/tree/68b89c87aa4bd789158127718184cf3a6a425d33
-Its original source and model are not modified. PigChrono adds a separate process
-adapter, calibration/validation interface and annotation synchronization.
-GazeFollower is licensed under CC BY-NC-SA 4.0. Attribution, NonCommercial and
-ShareAlike requirements apply to the corresponding component and adaptations.
-The complete upstream license is shipped under gaze-runtime/_internal/
-gazefollower-1.1.1.dist-info/licenses/LICENSE-CC-BY-NC-SA.
-https://creativecommons.org/licenses/by-nc-sa/4.0/
-Commercial use requires an appropriate authorization; contact the upstream
-maintainers. No restricted/private 32M model is included.
+The gaze feature uses the official GazeFollower2 WebSDK 2.4.0, loaded at runtime
+from its official npm/CDN distribution. An authorized personal Project Key and
+network access are required. Official authorization, domain and quota/usage
+terms apply; calibration may consume project credits. No demonstration key is
+included. The WebSDK/models are not redistributed as MIT PigChrono source.
+https://github.com/GanchengZhu/GazeFollower2
+https://gazefollower.com
 
-GazeFollower citation:
-Zhu, G., Duan, X., Huang, Z., Wang, R., Zhang, S., and Wang, Z. (2025).
-GazeFollower: An open-source system for deep learning-based gaze tracking with
-web cameras. Proceedings of the ACM on Computer Graphics and Interactive
-Techniques, 8(2), 1–18.
+Qt/PySide6, QtWebEngine/Chromium, QtWebChannel, shiboken6, Pillow and Python
+retain their own licenses. Upstream notices are preserved in bundled package
+metadata, Qt resources and licenses/. Chromium's third-party notices remain
+within the QtWebEngine runtime. Noto font licenses are in resources/fonts/.
+The dynamically linked libraries have not been modified and can be replaced
+with compatible builds subject to their licenses.
 
-Python, Qt/PySide6, shiboken6, Pillow, MediaPipe, MNN, NumPy, OpenCV, pandas,
-pygame, screeninfo and other dependencies retain their own licenses. Available
-upstream notices and license texts are included in the *.dist-info directories
-of the main runtime and gaze-runtime/_internal, in package data, and in licenses/.
-The MediaPipe face-landmark model is the public model distributed by GazeFollower.
-Noto font licenses are under annot_pipeline/resources/fonts.
-Additional upstream Python/MNN license texts are in licenses/; pygame's LGPL text
-is in gaze-runtime/licenses/pygame-LGPL-2.1.txt. The native libraries are dynamically
-linked and can be replaced with compatible builds; they have not been modified.
+This version does not ship GazeFollower 1, MNN, MediaPipe Python, pygame or
+their eye-model files. Existing annotation/gaze data is not part of this
+installer and is not removed by uninstalling it.
 
 https://www.python.org/
 https://code.qt.io/cgit/pyside/pyside-setup.git/
-https://github.com/google-ai-edge/mediapipe
-https://github.com/alibaba/MNN
-https://numpy.org/
-https://opencv.org/
-https://pandas.pydata.org/
-https://www.pygame.org/
+https://doc.qt.io/qt-6/qtwebengine-licensing.html

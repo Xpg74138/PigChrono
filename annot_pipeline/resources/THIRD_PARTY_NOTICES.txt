@@ -16,11 +16,12 @@ https://code.qt.io/cgit/qt/
 https://code.qt.io/cgit/pyside/pyside-setup.git/
 https://github.com/python-pillow/Pillow
 
-Desktop installers include an isolated GazeFollower runtime under gaze-runtime/.
-GazeFollower and its public model retain their CC BY-NC-SA 4.0 terms; the PigChrono
-MIT license does not replace them. See gaze-runtime/THIRD_PARTY_NOTICES.txt and
-gaze-runtime/_internal/gazefollower-1.1.1.dist-info/licenses/LICENSE-CC-BY-NC-SA.
-No private or restricted 32M model is included. Review the NonCommercial,
-attribution and ShareAlike terms before using or redistributing this component.
-https://github.com/GanchengZhu/GazeFollower
-https://creativecommons.org/licenses/by-nc-sa/4.0/
+Desktop installers include QtWebEngine/Chromium and QtWebChannel. Chromium's
+third-party notices are preserved in Qt resources and package metadata.
+Gaze recording loads the official GazeFollower2 WebSDK 2.4.0 through its official
+CDN at runtime and requires personal project authorization. Its SDK, models and
+services retain their official licensing/domain/quota terms, not PigChrono's MIT
+license. No demonstration key or GazeFollower 1 Python model is included.
+https://github.com/GanchengZhu/GazeFollower2
+https://github.com/GanchengZhu/GazeFollower2/blob/main/LICENSE
+https://doc.qt.io/qt-6/qtwebengine-licensing.html
