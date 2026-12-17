@@ -2359,6 +2359,8 @@ class WorkbenchMixin:
             self.set_visual_property(obj, "keyboardFocus", True)
         if event.type() == QEvent.InputMethod:
             self._ime_active = bool(event.preeditString())
+        if event.type() == QEvent.WindowDeactivate and obj is self:
+            self.timeline.stop_scrubbing()
         if event.type() == QEvent.WindowDeactivate and getattr(self, "_held_hand", False):
             self._held_hand = False
             self.set_hand(getattr(self, "_previous_hand", False))
@@ -2371,6 +2373,10 @@ class WorkbenchMixin:
             self.set_hand(getattr(self, "_previous_hand", False))
         if event.type() != QEvent.KeyPress:
             return super().eventFilter(obj, event)
+        if self.timeline.scrubbing:
+            if event.key() == Qt.Key_Escape:
+                self.timeline.stop_scrubbing()
+            return True
         if self._timeline_resize is not None:
             if event.key() == Qt.Key_Escape:
                 self.cancel_edit()

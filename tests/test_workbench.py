@@ -1768,6 +1768,114 @@ def test_playhead_tracks_first_last_and_zoomed_frames_without_writing(window, ap
     assert window.paths()["annotations"].read_bytes() == before
 
 
+@pytest.mark.parametrize("part", ["badge", "triangle", "posture", "relation"])
+def test_playhead_drags_across_intervals_without_editing_or_switching_lane(window, app, part):
+    seed_subject_history(window)
+    window.seek_seconds(1 / window.fps())
+    timeline = window.timeline
+    app.processEvents()
+    timeline.grab()
+    head = timeline.playhead_geometry
+    if part == "badge":
+        origin = head["badge"].center().toPoint()
+    elif part == "triangle":
+        origin = head["head"].boundingRect().center().toPoint()
+    else:
+        origin = QPoint(round(head["x"]), round(timeline.lane_centers()[part]))
+    before = window.output_path.read_bytes()
+    cursor = window.history.cursor
+    QTest.mouseMove(timeline, origin)
+    assert timeline.cursor().shape() == Qt.OpenHandCursor
+    QTest.mousePress(timeline, Qt.LeftButton, pos=origin)
+    assert timeline.cursor().shape() == Qt.ClosedHandCursor
+    assert window.frame_index == 1
+    QTest.mouseMove(timeline, QPoint(round(timeline.frame_x(5)), origin.y()))
+    assert window.frame_index == 4 and window.frame_spin.value() == 5
+    assert window.active_event_id == "sternal-1" and window._timeline_resize is None
+    QTest.mouseRelease(timeline, Qt.LeftButton, pos=QPoint(round(timeline.frame_x(9)), 10))
+    app.processEvents()
+    assert window.frame_index == 8 and window.active_event_id == "lateral-1"
+    assert not timeline.drag and not timeline.scrub_timer.isActive()
+    assert_annotation_mode(window, "posture")
+    assert window.output_path.read_bytes() == before and window.history.cursor == cursor
+
+
+def test_playhead_scrub_preserves_pending_interval_and_pauses_playback(window, app):
+    window.assign_label("sleeping")
+    assert window.mark_start()
+    pending = deepcopy(window.pending_start)
+    timeline = window.timeline
+    timeline.grab()
+    origin = timeline.playhead_geometry["badge"].center().toPoint()
+    window.toggle_playback()
+    QTest.mousePress(timeline, Qt.LeftButton, pos=origin)
+    assert not window.play_timer.isActive() and window.frame_index == 0
+    dest = QPoint(round(timeline.frame_x(7)) + origin.x() - timeline.LEFT, 10)
+    QTest.mouseMove(timeline, dest)
+    QTest.mouseRelease(timeline, Qt.LeftButton, pos=dest)
+    app.processEvents()
+    assert window.frame_index == 6 and not window.play_timer.isActive()
+    assert window.pending_start == pending and not window.output_path.exists()
+    assert_annotation_mode(window, "relation")
+    assert window.mark_end()
+    assert (window.events[0]["start_frame"], window.events[0]["end_frame"]) == ("1", "7")
+
+
+def test_ruler_seek_and_drag_clamp_to_zoomed_range_and_keep_lane(window, app):
+    assert window.switch_annotation_dimension("relation")
+    timeline = window.timeline
+    window.step_frame(3)
+    timeline.view = (3, 8)
+    app.processEvents()
+    timeline.grab()
+    origin = QPoint(round(timeline.frame_x(6)), 8)
+    QTest.mousePress(timeline, Qt.LeftButton, pos=origin)
+    assert window.frame_index == 5
+    QTest.mouseRelease(timeline, Qt.LeftButton, pos=QPoint(timeline.width() + 50, 25))
+    assert window.frame_index == 7
+    QTest.mousePress(timeline, Qt.LeftButton, pos=QPoint(round(timeline.frame_x(8)), 9))
+    QTest.mouseRelease(timeline, Qt.LeftButton, pos=QPoint(-20, 9))
+    assert window.frame_index == 2 and timeline.view_bounds() == (3, 8)
+    assert_annotation_mode(window, "relation")
+    assert not window.output_path.exists()
+
+
+def test_escape_stops_playhead_drag_without_discarding_pending_interval(window):
+    window.assign_label("standing")
+    assert window.mark_start()
+    timeline = window.timeline
+    QTest.mousePress(timeline, Qt.LeftButton, pos=QPoint(timeline.LEFT, 10))
+    QTest.mouseMove(timeline, QPoint(round(timeline.frame_x(4)), 10))
+    QTest.keyClick(timeline, Qt.Key_Escape)
+    QTest.mouseRelease(timeline, Qt.LeftButton, pos=QPoint(timeline.width(), 10))
+    assert window.frame_index == 3 and window.pending_start
+    assert not timeline.drag and not timeline.scrub_timer.isActive()
+    window.clear_pending()
+
+
+def test_playhead_stops_on_failed_save_without_dropping_draft(window, monkeypatch):
+    seed_interval(window, "posture")
+    window.inline_editor.notes.setPlainText("unsaved")
+    original_frame = window.frame_index
+    before = window.output_path.read_bytes()
+    attempts = []
+
+    def fail(*args):
+        attempts.append(1)
+        raise OSError("read-only drive")
+
+    monkeypatch.setattr(window, "write_all_events", fail)
+    timeline = window.timeline
+    origin = QPoint(round(timeline.frame_x(original_frame + 1)), 10)
+    QTest.mousePress(timeline, Qt.LeftButton, pos=origin)
+    QTest.mouseMove(timeline, QPoint(round(timeline.frame_x(6)), 10))
+    QTest.mouseRelease(timeline, Qt.LeftButton, pos=QPoint(round(timeline.frame_x(8)), 10))
+    assert attempts == [1] and window.frame_index == original_frame
+    assert not timeline.drag and window.editor_dirty
+    assert window.inline_editor.notes.toPlainText() == "unsaved"
+    assert window.output_path.read_bytes() == before
+
+
 def test_playhead_does_not_leave_a_stale_marker_when_offscreen_or_empty(window, app, monkeypatch):
     timeline = window.timeline
     timeline.grab()

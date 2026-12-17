@@ -814,6 +814,9 @@ class WorkbenchTimeline(QWidget):
         self._last_frame = None
         self.view = None
         self.playhead_geometry = None
+        self.scrub_timer = QTimer(self)
+        self.scrub_timer.setSingleShot(True)
+        self.scrub_timer.timeout.connect(self._flush_scrub)
         self.refresh_height()
         self.setFocusPolicy(Qt.StrongFocus)
         self.setMouseTracking(True)
@@ -880,6 +883,7 @@ class WorkbenchTimeline(QWidget):
             self._model_signature = signature
             self.refresh_height()
             if previous is None or previous[1] != signature[1] or previous[3] != signature[3]:
+                self.stop_scrubbing()
                 self.view = None
         frame = w.frame_index + 1
         if frame != self._last_frame and self.view:
@@ -944,7 +948,7 @@ class WorkbenchTimeline(QWidget):
         self.context_summary, self.context_status = (summary, status)
         self.refresh_model()
         self.setToolTip(
-            "每猪一条姿态、一条发生行为，维度内互斥；冲突需人工处理。Ctrl+滚轮缩放，Shift+滚轮平移；右键查看其他判断/图例/全段"
+            "拖动红色指针或时间刻度定位，拖动白色端点调整区间。Ctrl+滚轮缩放，Shift+滚轮平移。"
         )
         self.setAccessibleName(f"猪 {self.window.selected_track_id} · {self.current_summary}")
         self.update()
@@ -1157,27 +1161,91 @@ class WorkbenchTimeline(QWidget):
                     painter.drawText(box.adjusted(4, 0, -4, 0), Qt.AlignVCenter, "! 冲突")
         painter.restore()
 
+    @property
+    def scrubbing(self):
+        return self.drag is not None and self.drag["kind"] == "playhead"
+
+    def _hit_at(self, pos):
+        hit = next((h for h in reversed(self.regions) if h["rect"].contains(pos)), None)
+        # Keep selected interval handles usable when the red line crosses them.
+        if hit and hit.get("kind") and not self.window.pending_start:
+            return hit
+        frame = self.window.frame_index + 1
+        first, last = self.view_bounds()
+        if first <= frame <= last:
+            x = self.frame_x(frame)
+            badge = (
+                self.playhead_badge_rect(frame, self.font())
+                if pos.y() < self.ruler_height
+                else None
+            )
+            if abs(pos.x() - x) <= 6 or (badge is not None and badge.contains(pos)):
+                return {"kind": "playhead", "offset": pos.x() - x}
+        if pos.y() < self.ruler_height and pos.x() >= self.LEFT:
+            return {"kind": "playhead", "offset": None}
+        return hit
+
+    def _scrub_to(self, x, *, final=False):
+        # A badge at the edge of the viewport can be offset from its red line.
+        offset = self.drag["offset"]
+        if x < self.LEFT:
+            frame = self.view_bounds()[0]
+        elif x >= self.width() - 12:
+            frame = self.view_bounds()[1]
+        elif offset is None:
+            frame = self.frame_at(x)
+        else:
+            frame = self.boundary_frame(x - offset, "start")
+        self.drag["frame"] = frame
+        if final or not self.scrub_timer.isActive():
+            self._flush_scrub()
+
+    def _flush_scrub(self):
+        if not self.scrubbing:
+            return
+        frame = self.drag.pop("frame", None)
+        if frame is None or frame == self.window.frame_index + 1:
+            return
+        self.seekRequested.emit((frame - 1) / self.window.fps())
+        if frame != self.window.frame_index + 1:
+            # A failed autosave or disk read must not be retried on every move.
+            self.stop_scrubbing()
+        elif self.scrubbing:
+            # Keep only the newest request between previews. Release always seeks immediately.
+            self.scrub_timer.start(16)
+
+    def stop_scrubbing(self):
+        if self.scrubbing:
+            self.scrub_timer.stop()
+            self.drag = None
+            self.unsetCursor()
+
     def mousePressEvent(self, event):
-        if event.button() != Qt.LeftButton:
+        if event.button() != Qt.LeftButton or not self.window.frames or self.drag:
             return
         self.setFocus()
-        for hit in reversed(self.regions):
-            if hit["rect"].contains(event.position()):
-                if hit.get("kind"):
-                    self.drag = (
-                        dict(hit)
-                        if self.window.begin_timeline_drag(hit["event_id"], hit["kind"])
-                        else None
-                    )
+        hit = self._hit_at(event.position())
+        if hit and hit.get("kind") == "playhead":
+            self.window.pause_playback_for_edit()
+            self.drag = hit
+            self.setCursor(Qt.ClosedHandCursor)
+            QToolTip.hideText()
+            if hit["offset"] is None:
+                self._scrub_to(event.position().x())
+            return
+        if hit:
+            if hit.get("kind"):
+                if self.window.begin_timeline_drag(hit["event_id"], hit["kind"]):
+                    self.drag = dict(hit)
+            else:
+                frame = self.frame_at(event.position().x())
+                if hit["segment"].get("conflict"):
+                    self.conflict_menu(hit["segment"], frame).exec(event.globalPosition().toPoint())
                 else:
-                    frame = self.frame_at(event.position().x())
-                    if hit["segment"].get("conflict"):
-                        self.conflict_menu(hit["segment"], frame).exec(
-                            event.globalPosition().toPoint()
-                        )
-                    else:
-                        self.window.select_timeline_interval(hit["event_id"], frame)
-                return
+                    self.window.select_timeline_interval(hit["event_id"], frame)
+            return
+        if event.position().y() < self.ruler_height:
+            return
         dimension = min(
             self.lane_centers(), key=lambda d: abs(self.lane_centers()[d] - event.position().y())
         )
@@ -1188,7 +1256,12 @@ class WorkbenchTimeline(QWidget):
         self.seekRequested.emit((self.frame_at(event.position().x()) - 1) / self.window.fps())
 
     def mouseMoveEvent(self, event):
-        if self.drag:
+        if self.scrubbing and not event.buttons() & Qt.LeftButton:
+            # A modal dialog can receive the release during a slow frame read.
+            self.stop_scrubbing()
+        if self.scrubbing:
+            self._scrub_to(event.position().x())
+        elif self.drag:
             self.eventDragged.emit(
                 self.drag["event_id"],
                 self.drag["kind"],
@@ -1196,9 +1269,13 @@ class WorkbenchTimeline(QWidget):
                 / self.window.fps(),
             )
         else:
-            hit = next(
-                (h for h in reversed(self.regions) if h["rect"].contains(event.position())), None
-            )
+            hit = self._hit_at(event.position()) if self.window.frames else None
+            if hit and hit.get("kind") == "playhead":
+                self.setCursor(
+                    Qt.OpenHandCursor if hit["offset"] is not None else Qt.PointingHandCursor
+                )
+                QToolTip.hideText()
+                return
             self.setCursor(Qt.SizeHorCursor if hit and hit.get("kind") else Qt.PointingHandCursor)
             if hit and hit.get("segment"):
                 QToolTip.showText(event.globalPosition().toPoint(), hit["segment"]["tooltip"], self)
@@ -1229,8 +1306,13 @@ class WorkbenchTimeline(QWidget):
         lines.extend("类型待定：" + s["text"] for s in self.model["untyped"])
         QToolTip.showText(event.globalPosition().toPoint(), "\n".join(lines), self)
 
-    def mouseReleaseEvent(self, _event):
-        if _event.button() == Qt.LeftButton and self.drag:
+    def mouseReleaseEvent(self, event):
+        if event.button() != Qt.LeftButton:
+            return
+        if self.scrubbing:
+            self._scrub_to(event.position().x(), final=True)
+            self.stop_scrubbing()
+        elif self.drag:
             self.drag = None
             self.dragFinished.emit()
 

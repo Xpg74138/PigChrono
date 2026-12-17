@@ -136,7 +136,8 @@ use zero-padded numbers. The application opens extracted frames, not video files
 4. Press `]` or Enter to finish and save the entire interval.
 5. For existing records, edit fields or frame bounds directly. Changes are validated
    and saved approximately 450ms after input settles.
-6. Drag timeline endpoints to adjust the interval. Press Delete to remove the selected interval.
+6. Drag the red frame number, playhead or time ruler to pause and preview frames. Release to stay on the chosen frame.
+7. Drag the white handles to resize a selected interval. Press Delete to remove it.
 
 Each pig has a posture lane and a behaviour lane. At most one posture and one
 present behaviour may occupy a frame for that pig. The lanes are independent.
