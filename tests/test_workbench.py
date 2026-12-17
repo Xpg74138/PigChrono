@@ -1044,7 +1044,11 @@ def test_new_draft_navigation_and_playback_never_autosave_an_anchor(window, app)
     assert not window.events and not window.paths()["annotations"].exists()
     QTest.keyClick(window.canvas, Qt.Key_Space)
     assert window.play_timer.isActive()
-    QTest.qWait(95)
+    # Wait for the first decoded frame, including on slower external drives.
+    for _ in range(100):
+        QTest.qWait(20)
+        if window.frame_index > 2:
+            break
     QTest.keyClick(window.canvas, Qt.Key_Space)
     assert not window.play_timer.isActive() and window.frame_index > 2
     assert not window.events and not window.paths()["annotations"].exists()

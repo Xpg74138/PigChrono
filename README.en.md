@@ -125,13 +125,13 @@ use zero-padded numbers. The application opens extracted frames, not video files
 - IDs come from `group_id`, `id`, or `track_id`; ID `0` is supported.
 - The same pig must have a persistent ID across frames.
 - Multiple polygon parts per instance are supported. Pig SEG is read-only.
-- Facilities use classes `drinker` / `feeder`, persistent IDs and polygon SEG.
+- Facilities use `drinker`, `feeder` or custom target types, persistent IDs and polygon SEG.
 
 ## Annotation workflow
 
 1. Open the frame directory and select a pig on the canvas.
-2. Choose posture or behaviour, then a label. Select a target for directed behaviours;
-   incomplete targets may remain blank for later completion.
+2. Choose posture or behaviour, then a label. New behaviours default to Present.
+   You can leave an uncertain target blank and add it later.
 3. Press `[` to start an interval. Play with Space or seek to its endpoint.
 4. Press `]` or Enter to finish and save the entire interval.
 5. For existing records, edit fields or frame bounds directly. Changes are validated
@@ -158,9 +158,18 @@ Absent/unknown judgements remain distinct from present behaviours.
 | Behaviour | Sleeping | `sleeping` | None |
 
 Lying alone does not prove sleeping. Proximity alone does not prove drinking,
-feeding or aggression. Use `Ctrl+L` to inspect definitions or add labels.
-Custom labels are stored in the workspace's `label_catalog.json`; saved events carry
-a definition snapshot.
+feeding or aggression.
+
+### Labels and target types
+
+Press `Ctrl+L` to search, add, edit or delete custom labels and target types.
+Built-in entries are read-only. Enter a Chinese name, an English name and a definition.
+The identifier stays fixed after creation. For example, create a Ball target type,
+assign it to a new Pushing behaviour, then draw a ball instance in the facility editor.
+
+The workspace stores custom entries in `label_catalog.json`. Saved intervals keep
+their original definitions when a label changes or is removed. Update any facilities
+and labels using a target type before deleting it.
 
 ### Facilities
 
@@ -169,10 +178,16 @@ and ID, then propagate to all frames. Reuse only for a fixed camera,
 matching resolution and stationary facilities. Synchronization preserves pig shapes
 and creates source backups. A changed camera/resolution requires updated facility SEG.
 
+To remove a facility, select it, click Delete and sync all frames. This also works
+for the last facility. Clear or change any behaviour targets that reference the
+instance first. Saving a draft leaves the frame SEG files untouched.
+
 ### Saving and recovery
 
 - Existing intervals autosave after input settles. Numeric bounds commit on Enter/focus loss.
-- New ranges require Start → Finish/save. Cancelling does not write data.
+- Choose a subject, label and applicable judgement before starting an interval.
+  Finish to save it, or cancel to discard it.
+- Images and SEG are cached by frame. Reload the clip after external SEG changes.
 - Existing edits are flushed before changing subjects/clips, exporting or closing.
 - A failed write retains the draft and exposes Retry; `Ctrl+S` retries saving.
 - `Ctrl+Z` cancels a pending edit or undoes the last saved transaction;
@@ -192,6 +207,7 @@ Windows and Ubuntu use the same Ctrl-based bindings. `F1` shows the complete lis
 | Drinking / Feeding / Attacking / Sleeping | `5` / `6` / `7` / `9` |
 | Posture / Behaviour mode | `Ctrl+3` / `Ctrl+4` |
 | Start / Finish-save range | `[` / `]` or Enter |
+| Start / Finish while typing notes | `Ctrl+[` / `Ctrl+]` |
 | Play/pause | Space |
 | Previous/next frame; ±1 second | `←` / `→`; `Shift+←` / `Shift+→` |
 | First / Last / Jump to frame | `Home` / `End` / `G` |
@@ -229,6 +245,14 @@ See [configs/facilities.example.json](configs/facilities.example.json) for facil
 
 One `<frame-directory>__annotations.json` stores `postures`, `relations`,
 `legacy_behaviors` and `manual_corrections` using schema `pig-annotations/1.0`.
+The file defaults to the folder beside the frame directory. The app and data can be on different drives.
+For read-only media, choose **文件 → 更改标注保存目录** to copy the current clip's annotations
+to a writable directory. Edits, undo and redo then use that copy. If finishing an interval
+failed, press `]` again after switching. The app remembers the choice by the full frame
+directory path. Hover over the save status to see the active file. **文件 → 恢复片段原标注目录**
+reloads the original location and keeps both copies separate. **文件 → 复制最近错误详情**
+copies the latest error and paths to the clipboard.
+
 Frames are 1-based, the first image is time zero and endpoints are inclusive.
 `#1–50` and `#51–100` are adjacent, not overlapping.
 Timestamps are `(frame - 1) / fps`; duration is `(last - first + 1) / fps`.
@@ -275,13 +299,11 @@ The installer includes QtWebEngine, QtWebChannel and local bridge assets, with n
 separate Python gaze environment or GazeFollower 1 models. Installer checks do not
 access cameras or authorize the SDK. Actual capture requires network access and a personal key.
 
-The [release workflow](.github/workflows/release.yml) supports `v*` tags,
-`release/v*` branches and manual dispatch. Installers and `SHA256SUMS.txt` are
-published after tests and installation checks pass on both platforms.
-After committing a version update, push the matching tag (for example, `v0.0.6`),
-or enter `0.0.6` under Actions → Release installers → Run workflow.
-Use a new version for each release; published installer assets are not overwritten.
-Pushing only to `main` does not create a formal Release.
+Follow the [release checklist](docs/releasing.md). After pushing the release commit, run
+[Release installers](https://github.com/Xpg74138/PigChrono/actions/workflows/release.yml)
+on `main` with the version number (e.g. `0.0.6`). Both installers and `SHA256SUMS.txt`
+appear under [Releases](https://github.com/Xpg74138/PigChrono/releases) after both platforms
+pass the tests and installation checks.
 
 For Windows test builds, use [Windows preview installer](.github/workflows/windows-preview.yml).
 App/build/test changes pushed to `main` trigger a build; manual runs are also supported.

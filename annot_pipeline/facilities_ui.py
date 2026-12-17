@@ -250,6 +250,7 @@ class FacilityEditor(QDialog):
         available = self.screen().availableGeometry()
         self.resize(min(1240, available.width() - 40), min(820, available.height() - 60))
         self.items = deepcopy(items)
+        self.had_items = bool(items or getattr(parent, "removed_facilities", None))
         self.width_px, self.height_px = image.width(), image.height()
         for item in self.items:
             try:
@@ -285,6 +286,12 @@ class FacilityEditor(QDialog):
         self.class_combo = QComboBox()
         self.class_combo.addItem("饮水器", "drinker")
         self.class_combo.addItem("食槽", "feeder")
+        self.types = {
+            f["class"]: f["target_definition"] for f in items if f.get("target_definition")
+        }
+        self.types.update({t["key"]: t for t in getattr(parent, "custom_target_types", [])})
+        for key, spec in self.types.items():
+            self.class_combo.addItem(spec["name_zh"], key)
         self.geometry_label = QLabel("请沿设施轮廓描点，至少 3 个顶点")
         self.geometry_label.setWordWrap(True)
         self.confirmed = QCheckBox("已核对为真实设施本体")
@@ -320,11 +327,14 @@ class FacilityEditor(QDialog):
         new = QPushButton("新增设施")
         new.setAutoDefault(False)
         new.clicked.connect(lambda: self.new_item(save_current=True))
-        controls.addWidget(new)
-        delete = QPushButton("移除选中设施")
+        self.delete_button = delete = QPushButton("删除选中设施")
+        delete.setProperty("role", "danger")
         delete.setAutoDefault(False)
         delete.clicked.connect(self.delete_item)
-        controls.addWidget(delete)
+        manage = QHBoxLayout()
+        manage.addWidget(new)
+        manage.addWidget(delete)
+        controls.insertLayout(1, manage)
         draft = QPushButton("从筛选 ROI 导入草稿")
         draft.setAutoDefault(False)
         draft.clicked.connect(lambda: self.import_zones(zones))
@@ -371,8 +381,16 @@ class FacilityEditor(QDialog):
                 if item.get("needs_segmentation")
                 else ("已确认 SEG" if item.get("confirmed") else "SEG 待确认")
             )
-            self.list.addItem(f"{item['instance_id']} · {item['class']} · {state}")
+            index = self.class_combo.findData(item["class"])
+            title = self.class_combo.itemText(index) if index >= 0 else item["class"]
+            self.list.addItem(f"{item['instance_id']} · {title} · {state}")
         self.list.blockSignals(False)
+        self.delete_button.setEnabled(False)
+        self.confirm_all_button.setText(
+            "确认删除并同步全部帧"
+            if self.had_items and not self.items
+            else "确认全部设施并扩展到全部帧"
+        )
         self.canvas.update()
 
     def set_polygon(self, points: list, append: bool = False) -> None:
@@ -394,6 +412,7 @@ class FacilityEditor(QDialog):
         self.canvas.update()
 
     def select_item(self, index: int) -> None:
+        self.delete_button.setEnabled(0 <= index < len(self.items))
         if not 0 <= index < len(self.items):
             return
         item = self.items[index]
@@ -444,6 +463,8 @@ class FacilityEditor(QDialog):
             "image_height": self.height_px,
             "confirmed": confirm or self.confirmed.isChecked(),
         }
+        if item["class"] in self.types:
+            item["target_definition"] = self.types[item["class"]]
         try:
             item = normalized_segmentation(item)
         except ValueError as exc:
@@ -512,7 +533,7 @@ class FacilityEditor(QDialog):
         if self.id_input.text().strip() or self.pending_polygons or self.canvas.points:
             if not self.save_item():
                 return
-        if not self.items:
+        if not self.items and not self.had_items:
             QMessageBox.warning(self, "尚无设施", "请先填写实例 ID 并沿设施边界勾画 SEG 轮廓。")
             return
         try:
@@ -524,7 +545,11 @@ class FacilityEditor(QDialog):
                     raise ValueError(
                         f"设施 {item['instance_id']} 的参考图尺寸不符，请在首帧核对并重画。"
                     )
-            confirmed = validate_templates([dict(item, confirmed=True) for item in self.items])
+            confirmed = (
+                validate_templates([dict(item, confirmed=True) for item in self.items])
+                if self.items
+                else []
+            )
         except ValueError as exc:
             QMessageBox.warning(self, "设施仍需修改", str(exc))
             return

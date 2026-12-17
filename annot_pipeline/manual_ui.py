@@ -8,6 +8,7 @@ import os
 import tempfile
 import uuid
 from copy import deepcopy
+from functools import partial
 from pathlib import Path
 
 from PIL import Image
@@ -16,6 +17,7 @@ from PySide6.QtCore import (
     QPointF,
     QRectF,
     QSaveFile,
+    QSignalBlocker,
     Qt,
 )
 from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF
@@ -52,6 +54,7 @@ from annot_pipeline import label_catalog as catalog
 from annot_pipeline import legacy_annotations as legacy
 from annot_pipeline import relation_visualization as visual
 from annot_pipeline.config import resolve_project_path
+from annot_pipeline.disk_io import run_disk_task
 from annot_pipeline.facilities_ui import FacilityEditor
 from annot_pipeline.facility_labels import (
     normalized_segmentation,
@@ -78,6 +81,7 @@ class ManualRelationAnnotatorWindow(desktop.BehaviorAnnotatorWindow):
         self.facilities: list[dict] = []
         self.facility_drafts: list[dict] = []
         self.facilities_pending_sync = False
+        self.removed_facilities = frozenset()
         self.frame_facility_cache: dict[int, tuple[tuple, list[dict]]] = {}
         self.target_signature = None
         self.relation_hit_regions: list[dict] = []
@@ -938,8 +942,14 @@ class ManualRelationAnnotatorWindow(desktop.BehaviorAnnotatorWindow):
         if index >= 0:
             self.target_combo.setCurrentIndex(index)
 
+    def annotation_directory(self):
+        return self.frame_dir.parent
+
     def paths(self) -> dict[str, Path]:
-        return annotation_store.paths(self.frame_dir.parent / self.current_clip_id())
+        paths = annotation_store.paths(self.frame_dir)
+        if self.output_path:
+            paths["annotations"] = self.output_path
+        return paths
 
     def apply_annotation_document(self, document: dict) -> None:
         """Load editable rows without sharing mutable lists with the saved snapshot."""
@@ -952,22 +962,30 @@ class ManualRelationAnnotatorWindow(desktop.BehaviorAnnotatorWindow):
 
     def load_selected_dir(self) -> None:
         self.play_timer.stop()
+        previous = self.clip_generation
         super().load_selected_dir()
-        if self.annotation_load_error:
+        if previous != self.clip_generation and self.annotation_load_error:
             self.set_status("标注载入失败，已禁止覆盖保存：" + self.annotation_load_error)
 
     def load_events(self) -> None:
         self.clip_generation += 1
         self.frame_facility_cache.clear()
-        self.output_path = self.paths()["annotations"]
+        prefix = self.annotation_directory() / self.current_clip_id()
+        self.output_path = annotation_store.paths(prefix)["annotations"]
         self.annotation_load_error = ""
         try:
-            document, _ = annotation_store.load_clip(
-                self.frame_dir.parent / self.current_clip_id(),
-                camera_id=self.camera_id_value,
-                fps=self.fps(),
-                frame_count=len(self.frames),
-                frames_directory=self.frame_dir.name,
+            document, self.annotation_file_exists = run_disk_task(
+                self,
+                "正在载入片段标注…",
+                partial(
+                    annotation_store.load_clip,
+                    prefix,
+                    require_existing=prefix != self.frame_dir,
+                    camera_id=self.camera_id_value,
+                    fps=self.fps(),
+                    frame_count=len(self.frames),
+                    frames_directory=self.frame_dir.name,
+                ),
             )
         except (ValueError, OSError, TypeError, KeyError) as exc:
             self.annotation_load_error = str(exc)
@@ -1023,13 +1041,18 @@ class ManualRelationAnnotatorWindow(desktop.BehaviorAnnotatorWindow):
         camera = payload.get("cameras", {}).get(self.camera_id_value, {})
         configured = camera.get("facilities", [])
         self.facilities_pending_sync = bool(camera.get("facilities_pending_sync"))
+        self.removed_facilities = frozenset(
+            (item["instance_id"], item["class"])
+            for item in camera.get("pending_removals", {}).get(str(self.frame_dir), [])
+        )
         first = []
         if self.frames:
-            with Image.open(self.frames[0]) as image:
-                width, height = image.size
-            first = self.read_frame_facilities(1, width, height)
+            size = self.frame_image_size(0)
+            first = self.read_frame_facilities(1, size.width(), size.height())
         registry = {f["instance_id"]: f for f in configured}
         for facility in first:
+            if (facility["instance_id"], facility["class"]) in self.removed_facilities:
+                continue
             existing = registry.get(facility["instance_id"])
             if existing and self.facilities_pending_sync:
                 continue
@@ -1082,6 +1105,12 @@ class ManualRelationAnnotatorWindow(desktop.BehaviorAnnotatorWindow):
         if not self.frames:
             self.set_status("请先打开片段。")
             return
+        if self.pending_start:
+            self.set_status("请先结束或取消标注区间，再修改设施。")
+            return
+        if getattr(self, "editor_dirty", False) and self.inline_editor.row.get("event_id"):
+            if not self.save_inline_edit():
+                return
         self.play_timer.stop()
         path = self.facility_path()
         payload = desktop.read_json(path) or {"schema_version": "pig-facilities/1.0", "cameras": {}}
@@ -1098,51 +1127,79 @@ class ManualRelationAnnotatorWindow(desktop.BehaviorAnnotatorWindow):
         if dialog.exec() != QDialog.Accepted:
             return
         confirmed = {f"facility:{f['instance_id']}": f for f in dialog.items if f.get("confirmed")}
-        for event in self.events:
-            if event["dimension"] == "relation" and event.get("object_class") != "pig":
-                target = confirmed.get(event["object_id"])
-                if target is None or target["class"] != event["object_class"]:
-                    QMessageBox.warning(
-                        self,
-                        "设施仍被引用",
-                        "当前片段已保存关系引用了该设施。请保留它的 ID、类别及确认状态，"
-                        "或先修改相关事件。",
-                    )
-                    return
+        removed = self.removed_facilities.union(
+            (item["instance_id"], item["class"]) for item in existing
+        ).difference((item["instance_id"], item["class"]) for item in dialog.items)
+        references = (
+            self.events + self.partial_events + [row["_completion"] for row in self.legacy_rows()]
+        )
+        if getattr(self, "editor_dirty", False):
+            references.append(self.inline_editor.fields())
+        for event in references:
+            object_id = event.get("object_id") or ""
+            if not object_id.startswith("facility:"):
+                continue
+            name = object_id.removeprefix("facility:")
+            if not any(item["instance_id"] == name for item in existing):
+                continue
+            target = confirmed.get(object_id)
+            expected = (
+                event.get("object_class")
+                or (event.get("label_definition") or {}).get("target_class")
+                or data.BEHAVIOR_TARGET_CLASSES.get(event.get("predicate"))
+            )
+            if target is None or (expected and target["class"] != expected):
+                QMessageBox.warning(
+                    self,
+                    "设施仍被引用",
+                    f"设施 {name} 仍被引用。请先修改相关行为的目标，或将目标留空。",
+                )
+                return
         camera_record = payload.setdefault("cameras", {}).setdefault(self.camera_id_value, {})
         camera_record["facilities"] = dialog.items
         camera_record["facilities_pending_sync"] = True
-        data.atomic_json(path, payload)
+        removals = camera_record.setdefault("pending_removals", {})
+        removals[str(self.frame_dir)] = [
+            dict(instance_id=name, **{"class": category}) for name, category in sorted(removed)
+        ]
+        try:
+            data.atomic_json(path, payload)
+        except OSError as exc:
+            self.set_status(f"设施保存失败：{exc}")
+            return
         self.reload_facilities()
-        self.canvas.update()
-        confirmed_items = [f for f in dialog.items if f.get("confirmed")]
+        self.refresh_facility_views()
+        confirmed_items = list(confirmed.values())
         expand = getattr(dialog, "expand_requested", True)
-        if expand and confirmed_items:
+        if expand and (confirmed_items or removed):
             if not self.sync_facility_files(confirmed_items):
-                self.set_status("设施轮廓已保存，但未扩展成功；可点击再次写入全部帧 JSON 重试。")
+                self.set_status("设施草稿已保存，同步失败：" + self.propagation_status.text())
                 return
             self.reload_facilities()
-            self.canvas.update()
+            self.refresh_facility_views()
         self.set_status(
             "已保存设施并扩展到全部帧 JSON。"
-            if expand and confirmed_items
+            if expand and (confirmed_items or removed)
             else "设施草稿已保存。重新打开首帧窗口，点击底部“确认全部设施并扩展到全部帧”。"
         )
 
+    def refresh_facility_views(self):
+        self.canvas.update()
+        self.refresh_relation_visualization()
+        if getattr(self, "workbench_ready", False):
+            editor = self.inline_editor
+            editor.objects = self.current_visualization()["objects"]
+            with QSignalBlocker(editor.target):
+                editor.refresh_targets()
+            self.update_subject_context()
+
     def read_frame_facilities(self, frame_number: int, width: int, height: int) -> list[dict]:
-        path = self.frames[frame_number - 1].with_suffix(".json")
-        stat = path.stat() if path.exists() else None
-        signature = (
-            stat.st_mtime_ns if stat else None,
-            stat.st_size if stat else None,
-            self.camera_id_value,
-            width,
-            height,
-        )
+        signature = (self.camera_id_value, width, height)
         cached = self.frame_facility_cache.get(frame_number)
         if cached and cached[0] == signature:
             return cached[1]
-        payload = desktop.read_json(path) or {}
+        self.parse_frame_if_needed(frame_number)
+        payload = {"shapes": self.frame_annotations[frame_number].facilities}
         facilities = read_facilities(payload, width, height, self.camera_id_value)
         self.frame_facility_cache[frame_number] = (signature, facilities)
         return facilities
@@ -1153,14 +1210,20 @@ class ManualRelationAnnotatorWindow(desktop.BehaviorAnnotatorWindow):
             {
                 f["instance_id"]: f
                 for f in self.read_frame_facilities(frame_number, width, height)
-                if f.get("confirmed") and (not f.get("needs_segmentation"))
+                if f.get("confirmed")
+                and (not f.get("needs_segmentation"))
+                and (f["instance_id"], f["class"]) not in self.removed_facilities
             }
         )
         if self.facilities_pending_sync:
             for draft in self.facility_drafts:
                 registry.pop(draft["instance_id"], None)
             registry.update({f["instance_id"]: f for f in self.facilities})
-        return list(registry.values())
+        types = {t["key"]: t for t in getattr(self, "custom_target_types", [])}
+        return [
+            dict(f, target_definition=types[f["class"]]) if f["class"] in types else f
+            for f in registry.values()
+        ]
 
     def propagate_facilities(self) -> None:
         if self.facility_drafts:
@@ -1168,7 +1231,7 @@ class ManualRelationAnnotatorWindow(desktop.BehaviorAnnotatorWindow):
             return
         if self.sync_facility_files(self.facilities):
             self.reload_facilities()
-            self.canvas.update()
+            self.refresh_facility_views()
 
     def sync_facility_files(self, facilities: list[dict], *, start_frame: int = 1) -> bool:
         if not self.frames:
@@ -1180,20 +1243,30 @@ class ManualRelationAnnotatorWindow(desktop.BehaviorAnnotatorWindow):
         frames = self.frames[start_frame - 1 :]
         self.propagation_status.setText(f"正在检查并同步 {len(frames)} 帧 JSON…")
         self.propagation_status.repaint()
+        self.reset_prefetch_queue()
         try:
-
-            def progress(done: int, total: int) -> None:
-                if done == total or done % 50 == 0:
-                    self.propagation_status.setText(f"设施写入进度：{done}/{total} 帧 JSON")
-                    self.propagation_status.repaint()
-
-            result = propagate_facilities(frames, facilities, self.camera_id_value, progress)
+            result = run_disk_task(
+                self,
+                "检查、备份并同步设施…",
+                partial(
+                    propagate_facilities,
+                    frames,
+                    facilities,
+                    self.camera_id_value,
+                    removed=self.removed_facilities,
+                ),
+                with_progress=True,
+            )
         except (ValueError, OSError) as exc:
             self.propagation_status.setText(str(exc))
             self.set_status(f"设施同步未完成：{exc}")
             return False
         finally:
             self.frame_facility_cache.clear()
+            self.frame_annotations.clear()
+            self.base_pixmap_cache.clear()
+            self.preview_pixmap_frames.clear()
+            self.scaled_pixmap_cache.clear()
             if scanning:
                 self.annotation_scan_timer.start(40)
         message = f"共 {result.total} 帧：更新 {result.changed}，新建 JSON {result.created}。"
@@ -1227,9 +1300,11 @@ class ManualRelationAnnotatorWindow(desktop.BehaviorAnnotatorWindow):
             }
 
         if geometry(configured) == geometry(facilities):
-            camera["facilities_pending_sync"] = False
+            camera.get("pending_removals", {}).pop(str(self.frame_dir), None)
+            camera["facilities_pending_sync"] = bool(camera.get("pending_removals"))
             data.atomic_json(self.facility_path(), payload)
-            self.facilities_pending_sync = False
+            self.facilities_pending_sync = camera["facilities_pending_sync"]
+            self.removed_facilities = frozenset()
 
     def paint_zones(self, painter) -> None:
         if not self.display_geometry:
@@ -1331,13 +1406,12 @@ class ManualRelationAnnotatorWindow(desktop.BehaviorAnnotatorWindow):
             path = self.frames[self.frame_index].with_suffix(".json")
             self.annotation_status.setToolTip(str(path))
             if not rows:
-                labels = desktop.read_json(path) if path.exists() else None
-                names = sorted({str(s.get("label")) for s in (labels or {}).get("shapes", [])})
+                names = self.frame_annotations[self.frame_index + 1].labels
                 self.annotation_status.setText(
                     "标签未读取："
                     + (
                         f"JSON 类别 {', '.join(names)}，请核对 annotation.pig_labels 和实例 ID"
-                        if labels
+                        if names
                         else f"未找到有效同名 JSON：{path.name}"
                     )
                 )
@@ -1656,8 +1730,25 @@ class ManualRelationAnnotatorWindow(desktop.BehaviorAnnotatorWindow):
         if self.annotation_load_error:
             raise ValueError("原标注载入失败，禁止覆盖保存：" + self.annotation_load_error)
         document = self.annotation_bundle(events)
-        annotation_store.write(self.paths()["annotations"], document)
+        self.persist_annotations(document)
         self.annotation_document = document
+
+    def persist_annotations(self, document):
+        try:
+            run_disk_task(
+                self,
+                "正在保存标注…",
+                annotation_store.write_checked,
+                self.output_path,
+                document,
+                self.annotation_document,
+                self.annotation_file_exists,
+            )
+        except OSError as exc:
+            if not hasattr(self, "choose_annotation_directory"):
+                raise
+            raise OSError(f"无法写入，可用「文件 → 更改标注保存目录」。{exc}") from exc
+        self.annotation_file_exists = True
 
     def commit_annotation_state(
         self,
@@ -1792,6 +1883,7 @@ class ManualRelationAnnotatorWindow(desktop.BehaviorAnnotatorWindow):
         if target.suffix.lower() != ".json":
             target = target.with_name(target.name + ".json")
         protected = {path.resolve() for path in self.paths().values()}
+        protected.add(annotation_store.paths(self.frame_dir)["annotations"].resolve())
         protected.update(image.with_suffix(".json").resolve() for image in self.frames)
         if target.resolve() in protected:
             self.set_status("请选择其他导出文件，不能覆盖源标注或逐帧 SEG。标注已自动保存。")

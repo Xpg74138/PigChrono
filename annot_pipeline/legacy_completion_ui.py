@@ -100,7 +100,7 @@ class LegacyCompletionDialog(QDialog):
 
     def refresh_labels(self):
         previous = self.label.currentData()
-        self.label.blockSignals(True)
+        blocked = self.label.blockSignals(True)
         self.label.clear()
         self.label.addItem("未填写", None)
         dimension = self.dimension.currentData()
@@ -114,7 +114,7 @@ class LegacyCompletionDialog(QDialog):
         for key, text in choices:
             self.label.addItem(text, key)
         self.label.setCurrentIndex(max(0, self.label.findData(previous)))
-        self.label.blockSignals(False)
+        self.label.blockSignals(blocked)
         self.label.setEnabled(dimension is not None)
         self.target.setEnabled(dimension == "relation")
         self.state.setEnabled(dimension == "relation")

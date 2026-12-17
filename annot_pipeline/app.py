@@ -39,6 +39,7 @@ def main(argv: list[str] | None = None) -> None:
     window = ManualWorkbenchWindow(args.config or default_config(), args.clip_dir)
     window.show()
     if args.smoke_test:
+        from annot_pipeline.annotations import atomic_text
 
         def finish():
             error = window.annotation_load_error
@@ -55,13 +56,15 @@ def main(argv: list[str] | None = None) -> None:
                     "ok": not bool(error),
                     "error": error,
                     "frames": len(window.frames),
+                    "frame_dir": str(window.frame_dir),
+                    "annotation_path": str(window.output_path),
                     "mode": "manual",
                     "version": __version__,
                     "gaze": gaze_result,
                 }
             )
             if args.smoke_test_output:
-                args.smoke_test_output.write_text(result, encoding="utf-8")
+                atomic_text(args.smoke_test_output, result)
             if sys.stdout is not None:
                 print(result, flush=True)
             window.image_thread_pool.waitForDone(5000)

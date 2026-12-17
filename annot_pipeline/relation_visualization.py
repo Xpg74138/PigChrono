@@ -30,7 +30,10 @@ CLASS_LABELS = {"pig": "猪", "drinker": "饮水器", "feeder": "食槽"}
 
 
 def object_name(obj: dict) -> str:
-    return f"{CLASS_LABELS.get(obj['label'], obj['label'])} {obj['instance_id'].split(':', 1)[-1]}"
+    name = (obj.get("target_definition") or {}).get(
+        "name_zh", CLASS_LABELS.get(obj["label"], obj["label"])
+    )
+    return f"{name} {obj['instance_id'].split(':', 1)[-1]}"
 
 
 def review_label(row: dict) -> str:

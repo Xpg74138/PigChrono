@@ -4,6 +4,7 @@ from __future__ import annotations
 import csv
 import json
 import math
+import os
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
@@ -55,7 +56,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from annot_pipeline.clip_io import clip_directory, file_path, retry_sharing_errors
 from annot_pipeline.config import load_config, resolve_project_path
+from annot_pipeline.disk_io import run_disk_task
+from annot_pipeline.facility_labels import facility_class
 
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png"}
 PLAYBACK_SPEEDS = (0.25, 0.5, 1.0, 1.5, 2.0, 4.0)
@@ -137,11 +141,13 @@ def write_csv_rows(path: Path, rows: list[dict[str, str]]) -> None:
             writer.writerow({field: row.get(field, "") for field in CSV_FIELDS})
 
 
+@retry_sharing_errors
 def read_json(path: Path) -> Any:
-    if not path.exists():
+    try:
+        with file_path(path).open("r", encoding="utf-8-sig") as fh:
+            return json.load(fh)
+    except FileNotFoundError:
         return None
-    with path.open("r", encoding="utf-8") as fh:
-        return json.load(fh)
 
 
 def bbox_from_points(points: list[list[float]]) -> tuple[float, float, float, float] | None:
@@ -158,7 +164,10 @@ def bbox_from_points(points: list[list[float]]) -> tuple[float, float, float, fl
 def parse_frame_annotation_json(
     path: Path, frame_number: int, pig_labels: list[str] | None = None
 ) -> list[TrackRow]:
-    payload = read_json(path)
+    return parse_frame_shapes(read_json(path), frame_number, pig_labels)
+
+
+def parse_frame_shapes(payload, frame_number, pig_labels):
     if not isinstance(payload, dict):
         return []
     rectangles: dict[str, tuple[float, float, float, float]] = {}
@@ -219,20 +228,70 @@ def parse_frame_annotation_json(
     return rows
 
 
+@dataclass
+class FrameAnnotation:
+    tracks: list[TrackRow]
+    facilities: list[dict]
+    labels: list[str]
+
+
+def read_frame_annotation(image, number, pig_labels):
+    path = image.with_suffix(".json")
+    try:
+        payload = read_json(path) or {}
+        if not isinstance(payload, dict) or not isinstance(payload.get("shapes", []), list):
+            raise ValueError("SEG 格式无效。")
+        tracks = parse_frame_shapes(payload, number, pig_labels)
+        shapes = [s for s in payload.get("shapes", []) if isinstance(s, dict)]
+        return FrameAnnotation(
+            tracks,
+            [s for s in shapes if facility_class(s)],
+            [] if tracks else sorted({str(s.get("label")) for s in shapes}),
+        )
+    except (ValueError, TypeError, AttributeError, IndexError) as exc:
+        raise ValueError(f"{path.name}：{exc}") from exc
+
+
+def _images(directory):
+    with os.scandir(file_path(directory)) as entries:
+        for entry in entries:
+            if os.path.splitext(entry.name)[1].lower() in IMAGE_SUFFIXES and entry.is_file():
+                yield directory / entry.name
+
+
 def find_frame_dir(selected_dir: Path) -> Path | None:
-    if any(
-        path.suffix.lower() in IMAGE_SUFFIXES for path in selected_dir.iterdir() if path.is_file()
-    ):
+    if next(_images(selected_dir), None):
         return selected_dir
-    candidates = []
-    for child in sorted(selected_dir.iterdir()):
-        if not child.is_dir():
+    candidate = None
+    for child in selected_dir.iterdir():
+        try:
+            has_images = child.is_dir() and next(_images(child), None)
+        except PermissionError:
+            # Drive roots can contain protected sibling directories.
             continue
-        if any(path.suffix.lower() in IMAGE_SUFFIXES for path in child.iterdir() if path.is_file()):
-            candidates.append(child)
-    if len(candidates) == 1:
-        return candidates[0]
-    return None
+        if has_images:
+            if candidate is not None:
+                return None
+            candidate = child
+    return candidate
+
+
+def open_frames(raw, pig_labels):
+    root = clip_directory(Path(raw).expanduser())
+    frame_dir = find_frame_dir(root)
+    if not frame_dir:
+        raise ValueError("请打开包含帧图片的目录，或仅含一个片段的上一级目录。")
+    directory = root if frame_dir == root else clip_directory(frame_dir)
+    images = sorted(_images(directory))
+    if not images or not directory.name:
+        raise ValueError("请选择包含帧图片的片段子目录。")
+    return (
+        root,
+        directory,
+        images,
+        read_qimage(images[0]),
+        read_frame_annotation(images[0], 1, pig_labels),
+    )
 
 
 def collect_clip_manifest_rows(workspace_root: Path) -> list[dict[str, str]]:
@@ -287,6 +346,7 @@ def soften_color(hex_color: str, ratio: float = 0.84) -> QColor:
     return QColor(red, green, blue)
 
 
+@retry_sharing_errors
 def read_qimage(path: Path, preview_edge: int = 0) -> tuple[QImage, QSize]:
     # Native decoding owns its image buffer and avoids PIL's RGB/bytes/copy
     # round trip. Do not auto-rotate: SEG coordinates refer to source pixels.
@@ -299,7 +359,7 @@ def read_qimage(path: Path, preview_edge: int = 0) -> tuple[QImage, QSize]:
     if not image.isNull():
         return image, source_size if source_size.isValid() else image.size()
     # Keep formats whose optional Qt codec is unavailable (e.g. some TIFFs).
-    with Image.open(path).convert("RGB") as image:
+    with Image.open(file_path(path)).convert("RGB") as image:
         width, height = image.size
         raw = image.tobytes("raw", "RGB")
     return QImage(raw, width, height, width * 3, QImage.Format_RGB888).copy(), QSize(width, height)
@@ -310,29 +370,43 @@ def load_qimage(path: Path) -> QImage:
 
 
 class ImagePrefetchSignals(QObject):
-    loaded = Signal(int, int, QImage, int, int)
+    loaded = Signal(int, int, QImage, int, int, object)
     failed = Signal(int, int, str)
 
 
 class ImagePrefetchWorker(QRunnable):
     def __init__(
-        self, generation: int, frame_index: int, image_path: Path, *, preview: bool = False
+        self,
+        generation: int,
+        frame_index: int,
+        image_path: Path,
+        *,
+        preview: bool = False,
+        include_annotation=True,
+        pig_labels=None,
     ) -> None:
         super().__init__()
         self.generation = generation
         self.frame_index = frame_index
         self.image_path = image_path
         self.preview = preview
+        self.include_annotation = include_annotation
+        self.pig_labels = pig_labels
         self.signals = ImagePrefetchSignals()
 
     def run(self) -> None:
         try:
             image, size = read_qimage(self.image_path, 1280 if self.preview else 0)
+            annotation = (
+                read_frame_annotation(self.image_path, self.frame_index + 1, self.pig_labels)
+                if self.include_annotation
+                else None
+            )
         except Exception as exc:  # pragma: no cover - defensive path
             self.signals.failed.emit(self.generation, self.frame_index, str(exc))
             return
         self.signals.loaded.emit(
-            self.generation, self.frame_index, image, size.width(), size.height()
+            self.generation, self.frame_index, image, size.width(), size.height(), annotation
         )
 
 
@@ -533,6 +607,8 @@ class TimelineWidget(QWidget):
 
 
 class BehaviorAnnotatorWindow(QMainWindow):
+    scan_completed = Signal(int, object, str)
+
     def __init__(self, config_path: str, initial_dir: str | None = None) -> None:
         super().__init__()
         self.setWindowTitle("行为标注工具")
@@ -556,7 +632,10 @@ class BehaviorAnnotatorWindow(QMainWindow):
         self.tracks_by_frame: dict[int, list[TrackRow]] = {}
         self.track_summary: dict[str, dict[str, Any]] = {}
         self.track_items: dict[str, QTreeWidgetItem] = {}
-        self.parsed_frame_indices: set[int] = set()
+        self.frame_annotations: dict[int, FrameAnnotation] = {}
+        self.pig_labels = self.config.get("annotation", {}).get("pig_labels")
+        self.scan_busy = False
+        self.scan_completed.connect(self.apply_scan_results)
         self.visible_tracks_cache_frame = -1
         self.visible_tracks_cache: list[TrackRow] = []
         self.last_visible_track_ids: set[str] = set()
@@ -1135,44 +1214,43 @@ class BehaviorAnnotatorWindow(QMainWindow):
         return f"{seconds:.1f}s"
 
     def choose_and_load_dir(self) -> None:
-        path = QFileDialog.getExistingDirectory(self, "选择片段目录")
+        path = QFileDialog.getExistingDirectory(
+            self, "选择片段目录", "", QFileDialog.ShowDirsOnly | QFileDialog.DontResolveSymlinks
+        )
         if path:
             self.path_input.setText(path)
             self.load_selected_dir()
 
     def load_selected_dir(self) -> None:
+        scanning = self.annotation_scan_timer.isActive()
         self.annotation_scan_timer.stop()
         self.play_timer.stop()
         self._playback_started_at = None
-        self.prefetch_generation += 1
-        self.pending_image_tasks.clear()
-        self.failed_image_tasks.clear()
-        self.image_thread_pool.clear()
+        self.reset_prefetch_queue()
         raw = self.path_input.text().strip()
         if not raw:
             self.set_status("请先输入或选择目录。")
+            if scanning:
+                self.annotation_scan_timer.start(40)
             return
-        selected_root = Path(raw).expanduser()
-        if not selected_root.exists():
-            self.set_status("目录不存在。")
-            return
-        frame_dir = find_frame_dir(selected_root.resolve())
-        if frame_dir is None:
-            self.set_status(
-                "目录中没有找到帧图片；如果是上一级目录，请确保里面只包含一个片段目录。"
+        try:
+            root, directory, images, (image, size), annotation = run_disk_task(
+                self, "正在读取帧目录和首帧…", open_frames, raw, self.pig_labels
             )
+        except (ValueError, OSError, RuntimeError) as exc:
+            self.set_status(f"打开片段失败：{exc}")
+            if scanning:
+                self.annotation_scan_timer.start(40)
             return
-
-        self.selected_root_dir = selected_root.resolve()
-        self.frame_dir = frame_dir.resolve()
-        self.frames = sorted(
-            path for path in self.frame_dir.iterdir() if path.suffix.lower() in IMAGE_SUFFIXES
-        )
+        self.selected_root_dir = root
+        self.frame_dir = directory
+        self.frames = images
         self.frame_index = 0
         self.tracks_by_frame = {}
         self.track_summary = {}
         self.track_items = {}
-        self.parsed_frame_indices = set()
+        self.frame_annotations.clear()
+        self.scan_busy = False
         self.visible_tracks_cache_frame = -1
         self.visible_tracks_cache = []
         self.last_visible_track_ids = set()
@@ -1187,8 +1265,8 @@ class BehaviorAnnotatorWindow(QMainWindow):
         self.editing_event_id = ""
         self.pending_start = None
         self.notes_input.clear()
-        if self.frames:
-            self.parse_frame_if_needed(1)
+        self.cache_base_pixmap(0, QPixmap.fromImage(image), size)
+        self.cache_annotation(1, annotation)
 
         clip_id = self.current_clip_id()
         self.current_manifest_row = self.match_manifest_row(clip_id)
@@ -1208,29 +1286,53 @@ class BehaviorAnnotatorWindow(QMainWindow):
         if not self.frames:
             self.annotation_scan_timer.stop()
             return
-        if self.play_timer.isActive():
-            return  # Prioritize displaying frames over the background queue scan.
-        total = len(self.frames)
-        processed = 0
-        deadline = monotonic() + 0.006
-        touched_tracks: set[str] = set()
-        while self.annotation_scan_next_index <= total and processed < 20:
-            rows = self.parse_frame_if_needed(self.annotation_scan_next_index)
-            for row in rows:
-                touched_tracks.add(row.track_id)
-            self.annotation_scan_next_index += 1
-            processed += 1
-            if monotonic() >= deadline:
-                break
-        if touched_tracks:
-            self.render_track_list(incremental=True, track_ids=touched_tracks)
-        else:
-            self.update_track_visibility_states()
-        if self.annotation_scan_next_index > total:
+        if self.play_timer.isActive() or self.scan_busy:
+            return
+        start = self.annotation_scan_next_index
+        stop = min(start + 20, len(self.frames) + 1)
+        pending = [
+            (n, self.frames[n - 1]) for n in range(start, stop) if n not in self.frame_annotations
+        ]
+        generation = self.prefetch_generation
+        if not pending:
+            self.apply_scan_results(generation, [], "")
+            return
+        self.scan_busy = True
+        labels = self.pig_labels
+
+        def scan():
+            results, error = [], ""
+            for n, image in pending:
+                try:
+                    results.append((n, read_frame_annotation(image, n, labels)))
+                except (OSError, ValueError) as exc:
+                    error = str(exc)
+            self.scan_completed.emit(generation, results, error)
+
+        self.image_thread_pool.start(scan, -1)
+
+    def apply_scan_results(self, generation, results, error):
+        if generation != self.prefetch_generation:
+            return
+        self.scan_busy = False
+        for n, annotation in results:
+            self.cache_annotation(n, annotation)
+        start = self.annotation_scan_next_index
+        self.annotation_scan_next_index = min(start + 20, len(self.frames) + 1)
+        touched = {
+            row.track_id
+            for n in range(start, self.annotation_scan_next_index)
+            for row in self.tracks_by_frame.get(n, [])
+        }
+        if touched and not self.play_timer.isActive():
+            self.render_track_list(incremental=True, track_ids=touched)
+        if self.annotation_scan_next_index > len(self.frames):
             self.annotation_scan_timer.stop()
             self.set_status(f"已加载 {len(self.frames)} 帧")
         else:
-            self.set_status(f"加载实例 {self.annotation_scan_next_index - 1}/{total}")
+            self.set_status(f"加载实例 {self.annotation_scan_next_index - 1}/{len(self.frames)}")
+        if error:
+            self.set_status("部分分割读取失败：" + error)
 
     def current_clip_id(self) -> str:
         return self.frame_dir.name if self.frame_dir else ""
@@ -1251,35 +1353,36 @@ class BehaviorAnnotatorWindow(QMainWindow):
         self.zone_id_value = self.current_manifest_row.get("zone_id") or ""
         self.zone_type_value = self.current_manifest_row.get("zone_type") or ""
 
-    def parse_frame_if_needed(self, frame_number: int) -> list[TrackRow]:
-        if frame_number in self.parsed_frame_indices:
-            return self.tracks_by_frame.get(frame_number, [])
-        if frame_number < 1 or frame_number > len(self.frames):
-            return []
-        image_path = self.frames[frame_number - 1]
-        json_path = image_path.with_suffix(".json")
-        rows: list[TrackRow] = []
-        if json_path.exists():
-            rows = parse_frame_annotation_json(
-                json_path, frame_number, self.config.get("annotation", {}).get("pig_labels")
+    def cache_annotation(self, frame_number, annotation):
+        if frame_number in self.frame_annotations:
+            return
+        self.frame_annotations[frame_number] = annotation
+        if frame_number in self.tracks_by_frame:
+            return
+        self.tracks_by_frame[frame_number] = annotation.tracks
+        for row in annotation.tracks:
+            item = self.track_summary.setdefault(
+                row.track_id,
+                dict(
+                    track_id=row.track_id,
+                    frame_count=0,
+                    first_frame=frame_number,
+                    last_frame=frame_number,
+                ),
             )
-            if rows:
-                self.tracks_by_frame[frame_number] = rows
-                for row in rows:
-                    item = self.track_summary.setdefault(
-                        row.track_id,
-                        {
-                            "track_id": row.track_id,
-                            "frame_count": 0,
-                            "first_frame": frame_number,
-                            "last_frame": frame_number,
-                        },
-                    )
-                    item["frame_count"] += 1
-                    item["first_frame"] = min(item["first_frame"], frame_number)
-                    item["last_frame"] = max(item["last_frame"], frame_number)
-        self.parsed_frame_indices.add(frame_number)
-        return self.tracks_by_frame.get(frame_number, [])
+            item["frame_count"] += 1
+            item["first_frame"] = min(item["first_frame"], frame_number)
+            item["last_frame"] = max(item["last_frame"], frame_number)
+
+    def parse_frame_if_needed(self, frame_number: int) -> list[TrackRow]:
+        if not 1 <= frame_number <= len(self.frames):
+            return []
+        if frame_number not in self.frame_annotations:
+            annotation = read_frame_annotation(
+                self.frames[frame_number - 1], frame_number, self.pig_labels
+            )
+            self.cache_annotation(frame_number, annotation)
+        return self.tracks_by_frame[frame_number]
 
     def rebuild_event_indices(self) -> None:
         self.events.sort(
@@ -1663,10 +1766,30 @@ class BehaviorAnnotatorWindow(QMainWindow):
         if playing:
             self.play_timer.stop()
             self.reset_prefetch_queue()
+        path = self.frames[target]
+        need_image = target not in self.base_pixmap_cache or target in self.preview_pixmap_frames
+        need_seg = target + 1 not in self.frame_annotations
+        decoded = None
+        if need_image or need_seg:
+            labels = self.pig_labels
+
+            def read_target():
+                return (
+                    read_qimage(path) if need_image else None,
+                    read_frame_annotation(path, target + 1, labels) if need_seg else None,
+                )
+
+            try:
+                decoded, annotation = run_disk_task(self, f"读取第 {target + 1} 帧…", read_target)
+            except (ValueError, OSError) as exc:
+                self.set_status(f"切帧失败：{exc}")
+                return
+            if annotation is not None:
+                self.cache_annotation(target + 1, annotation)
         self.frame_index = target
+        if decoded:
+            self.cache_base_pixmap(target, QPixmap.fromImage(decoded[0]), decoded[1])
         if playing:
-            # Explicit seeks may decode once; regular playback never does.
-            self.get_base_pixmap(target)
             self.reset_playback_clock()
             self.play_timer.start(self.playback_interval_ms())
             self.prefetch_playback_frames(target)
@@ -1790,12 +1913,12 @@ class BehaviorAnnotatorWindow(QMainWindow):
         return self.cache_base_pixmap(frame_index, pixmap)
 
     def get_display_pixmap(self, frame_index: int) -> QPixmap:
-        if not self.play_timer.isActive():
-            return self.get_base_pixmap(frame_index)
         cached = self.base_pixmap_cache.get(frame_index)
         if cached is not None:
             self.base_pixmap_cache.move_to_end(frame_index)
             return cached
+        if not self.play_timer.isActive():
+            return self.get_base_pixmap(frame_index)
         self.enqueue_prefetch(frame_index, priority=10)
         return QPixmap()
 
@@ -2132,6 +2255,7 @@ class BehaviorAnnotatorWindow(QMainWindow):
 
     def reset_prefetch_queue(self, *, keep_failures: bool = False) -> None:
         self.prefetch_generation += 1
+        self.scan_busy = False
         self.image_thread_pool.clear()
         self.pending_image_tasks.clear()
         if not keep_failures:
@@ -2171,19 +2295,32 @@ class BehaviorAnnotatorWindow(QMainWindow):
         self.pending_image_tasks.add(frame_index)
         generation = self.prefetch_generation
         worker = ImagePrefetchWorker(
-            generation, frame_index, self.frames[frame_index], preview=self.play_timer.isActive()
+            generation,
+            frame_index,
+            self.frames[frame_index],
+            preview=self.play_timer.isActive(),
+            include_annotation=frame_index + 1 not in self.frame_annotations,
+            pig_labels=self.pig_labels,
         )
         worker.signals.loaded.connect(self.on_prefetch_loaded)
         worker.signals.failed.connect(self.on_prefetch_failed)
         self.image_thread_pool.start(worker, priority)
 
     def on_prefetch_loaded(
-        self, generation: int, frame_index: int, image: QImage, width: int = 0, height: int = 0
+        self,
+        generation: int,
+        frame_index: int,
+        image: QImage,
+        width: int = 0,
+        height: int = 0,
+        annotation=None,
     ) -> None:
         if generation != self.prefetch_generation:
             return
         self.pending_image_tasks.discard(frame_index)
         self.failed_image_tasks.pop(frame_index, None)
+        if annotation is not None:
+            self.cache_annotation(frame_index + 1, annotation)
         if frame_index in self.base_pixmap_cache:
             return
         pixmap = QPixmap.fromImage(image)

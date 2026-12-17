@@ -1,4 +1,4 @@
-"""Compact, explicit additions to the manual annotation ethogram."""
+"""Manage the workspace ethogram and facility types with stable identifiers."""
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -10,8 +10,10 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QListWidget,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QTabBar,
     QVBoxLayout,
     QWidget,
 )
@@ -20,15 +22,31 @@ from annot_pipeline import label_catalog as catalog
 
 
 class LabelManagerDialog(QDialog):
-    def __init__(self, parent, definitions, add_callback, dimension="posture"):
+    def __init__(self, parent, dimension="posture"):
         super().__init__(parent)
-        self.definitions = definitions
-        self.add_callback = add_callback
+        self.owner = parent
+        self.editing = None
         self.key_edited = False
-        self.setWindowTitle("标签管理 · 姿态 / 行为")
+        self.setWindowTitle("标签与目标类型管理")
         self.setWindowModality(Qt.WindowModal)
         self.resize(730, 610)
         outer = QVBoxLayout(self)
+        self.kind = QTabBar()
+        self.kind.addTab("姿态 / 行为标签")
+        self.kind.addTab("目标类型")
+        self.kind.setExpanding(False)
+        self.kind.setDrawBase(False)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("搜索中文名、英文名、标识或定义")
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(self.filter_list)
+        self.new_button = QPushButton("新建")
+        self.new_button.clicked.connect(self.new_entry)
+        toolbar = QHBoxLayout()
+        toolbar.addWidget(self.kind)
+        toolbar.addWidget(self.search, 1)
+        toolbar.addWidget(self.new_button)
+        outer.addLayout(toolbar)
         columns = QHBoxLayout()
         self.listing = QListWidget()
         self.listing.setMinimumWidth(190)
@@ -36,8 +54,11 @@ class LabelManagerDialog(QDialog):
         right = QWidget()
         form_column = QVBoxLayout(right)
         form_column.setContentsMargins(0, 0, 0, 0)
-        form_column.addWidget(QLabel("新增标签（* 必填）"))
-        form = QFormLayout()
+        self.heading = QLabel()
+        form_column.addWidget(self.heading)
+        self.form = form = QFormLayout()
+        form.setFormAlignment(Qt.AlignTop)
+        form.setVerticalSpacing(10)
         self.dimension = QComboBox()
         self.dimension.addItem("姿态", "posture")
         self.dimension.addItem("行为", "relation")
@@ -55,8 +76,6 @@ class LabelManagerDialog(QDialog):
         self.definition.setPlaceholderText("判定依据与排除条件")
         self.definition.setMaximumHeight(105)
         self.target = QComboBox()
-        for key, label in catalog.TARGETS.items():
-            self.target.addItem(label, key)
         for title, field in (
             ("类型 *", self.dimension),
             ("中文名称 *", self.name_zh),
@@ -68,7 +87,6 @@ class LabelManagerDialog(QDialog):
             form.addRow(title, field)
         form_column.addLayout(form)
         self.dimension.currentIndexChanged.connect(self.update_target)
-        self.update_target()
         self.error = QLabel()
         self.error.setWordWrap(True)
         self.error.setStyleSheet("color: #b91c1c;")
@@ -76,7 +94,15 @@ class LabelManagerDialog(QDialog):
         self.add_button = QPushButton("新增标签")
         self.add_button.setProperty("role", "primary")
         self.add_button.clicked.connect(self.add_label)
-        form_column.addWidget(self.add_button)
+        self.delete_button = QPushButton("删除")
+        self.delete_button.setProperty("role", "danger")
+        self.delete_button.clicked.connect(self.delete_entry)
+        for button in (self.new_button, self.add_button, self.delete_button):
+            button.setAutoDefault(False)
+        actions = QHBoxLayout()
+        actions.addWidget(self.delete_button)
+        actions.addWidget(self.add_button, 1)
+        form_column.addLayout(actions)
         self.details = QPlainTextEdit()
         self.details.setReadOnly(True)
         self.details.setPlaceholderText("选择标签查看定义")
@@ -90,6 +116,7 @@ class LabelManagerDialog(QDialog):
         close.rejected.connect(self.reject)
         outer.addWidget(close)
         self.listing.currentItemChanged.connect(self.show_definition)
+        self.kind.currentChanged.connect(self.refresh_list)
         self.refresh_list()
 
     def suggest_key(self, text):
@@ -98,7 +125,7 @@ class LabelManagerDialog(QDialog):
 
     def update_target(self):
         posture = self.dimension.currentData() == "posture"
-        self.target.setEnabled(not posture)
+        self.target.setEnabled(not posture and self.kind.currentIndex() == 0)
         self.target.setItemText(0, "不适用（姿态无客体）" if posture else catalog.TARGETS["none"])
         self.name_zh.setPlaceholderText("例如：跪姿" if posture else "例如：梳理")
         self.name_en.setPlaceholderText("例如：Kneeling" if posture else "例如：Grooming")
@@ -106,60 +133,157 @@ class LabelManagerDialog(QDialog):
             self.target.setCurrentIndex(0)
 
     def refresh_list(self):
+        self.search.clear()
         self.listing.clear()
-        for custom, entries in ((False, catalog.builtin_definitions()), (True, self.definitions)):
-            for entry in entries:
-                self.listing.addItem(
-                    ("＋ " if custom else "内置 · ")
-                    + ("姿态 · " if entry["dimension"] == "posture" else "行为 · ")
-                    + entry["name_zh"]
+        self.target.clear()
+        for key, name in catalog.TARGETS.items():
+            self.target.addItem(name, key)
+        for spec in self.owner.custom_target_types:
+            self.target.addItem(spec["name_zh"], spec["key"])
+        types = self.kind.currentIndex() == 1
+        self.form.setRowVisible(self.dimension, not types)
+        self.form.setRowVisible(self.target, not types)
+        if types:
+            builtin = [
+                dict(
+                    key=key,
+                    name_zh=name,
+                    name_en=key.title(),
+                    definition="内置目标类型",
+                    dimension="target",
                 )
-                self.listing.item(self.listing.count() - 1).setData(Qt.UserRole, entry)
-                self.listing.item(self.listing.count() - 1).setToolTip(
+                for key, name in catalog.TARGETS.items()
+            ]
+            custom = self.owner.custom_target_types
+        else:
+            builtin = catalog.builtin_definitions()
+            custom = self.owner.custom_label_definitions
+        for built_in, entries in ((True, builtin), (False, custom)):
+            for entry in entries:
+                category = (
+                    "" if types else ("姿态 · " if entry["dimension"] == "posture" else "行为 · ")
+                )
+                self.listing.addItem(("内置 · " if built_in else "") + category + entry["name_zh"])
+                item = self.listing.item(self.listing.count() - 1)
+                item.setData(Qt.UserRole, entry)
+                item.setData(Qt.UserRole + 1, built_in)
+                item.setToolTip(
                     entry["name_zh"] + " / " + entry["name_en"] + "\n" + entry["definition"]
                 )
+        self.new_entry()
+
+    def filter_list(self, text):
+        for index in range(self.listing.count()):
+            item = self.listing.item(index)
+            haystack = item.toolTip() + " " + item.data(Qt.UserRole)["key"]
+            item.setHidden(text.strip().casefold() not in haystack.casefold())
+        if self.listing.currentItem() and self.listing.currentItem().isHidden():
+            self.new_entry()
+
+    def new_entry(self):
+        self.listing.setCurrentRow(-1)
+        self.show_definition(None)
+        self.name_zh.setFocus()
 
     def show_definition(self, current, _previous=None):
-        if current:
-            entry = current.data(Qt.UserRole)
-            target = (
-                "不适用（姿态无客体）"
-                if entry["dimension"] == "posture"
-                else catalog.TARGETS[entry["target_class"]]
-            )
-            self.details.setPlainText(
-                f"{entry['name_zh']} / {entry['name_en']}\n标识：{entry['key']}\n"
-                f"目标：{target}\n定义：{entry['definition']}"
-            )
+        entry = current.data(Qt.UserRole) if current else {}
+        builtin = bool(current and current.data(Qt.UserRole + 1))
+        types = self.kind.currentIndex() == 1
+        title = "目标类型" if types else "标签"
+        self.editing = entry or None
+        self.key_edited = bool(entry)
+        self.heading.setText(("内置 · 只读" if builtin else "编辑" if entry else "新增") + title)
+        self.add_button.setText("保存修改" if entry else "新增" + title)
+        writable = not builtin and not self.owner.label_catalog_error
+        self.add_button.setEnabled(bool(writable))
+        self.delete_button.setEnabled(bool(entry and writable))
+        self.dimension.setEnabled(not entry)
+        self.key.setReadOnly(bool(entry))
+        for widget in (self.name_zh, self.name_en, self.definition):
+            widget.setReadOnly(builtin)
+        self.name_zh.setText(entry.get("name_zh", ""))
+        self.name_en.setText(entry.get("name_en", ""))
+        self.key.setText(entry.get("key", ""))
+        self.definition.setPlainText(entry.get("definition", ""))
+        if entry and not types:
+            self.dimension.setCurrentIndex(self.dimension.findData(entry["dimension"]))
+        self.update_target()
+        if types:
+            self.name_zh.setPlaceholderText("例如：玩具")
+            self.name_en.setPlaceholderText("例如：Toy")
+        self.target.setCurrentIndex(max(0, self.target.findData(entry.get("target_class"))))
+        if builtin:
+            self.target.setEnabled(False)
+        self.details.setPlainText(current.toolTip() if current else "")
+        self.details.setVisible(builtin)
+        self.form.setRowVisible(self.definition, not builtin)
+        self.add_button.setVisible(not builtin)
+        self.delete_button.setVisible(bool(entry and not builtin))
+        self.error.setStyleSheet("color: #b91c1c;")
+        self.error.setText(
+            "标签库读取失败：" + self.owner.label_catalog_error
+            if self.owner.label_catalog_error
+            else ""
+        )
 
     def add_label(self):
-        try:
-            entry = catalog.validate_new_definition(
-                dict(
-                    dimension=self.dimension.currentData(),
-                    name_zh=self.name_zh.text(),
-                    name_en=self.name_en.text(),
-                    key=self.key.text(),
-                    definition=self.definition.toPlainText(),
-                    target_class=self.target.currentData(),
-                )
+        entry = dict(
+            name_zh=self.name_zh.text(),
+            name_en=self.name_en.text(),
+            key=self.key.text().strip(),
+            definition=self.definition.toPlainText(),
+        )
+        if self.kind.currentIndex() == 0:
+            entry.update(
+                dimension=self.dimension.currentData(), target_class=self.target.currentData()
             )
-            if any(entry["key"] == existing["key"] for existing in self.definitions):
-                raise ValueError("英文标识已存在，请使用新的唯一标识。")
-            definitions = catalog.merge_definitions(self.definitions, [entry])
-            self.add_callback(entry)
+            if self.editing and self.editing.get("color"):
+                entry["color"] = self.editing["color"]
+            if entry["target_class"] not in catalog.TARGETS:
+                entry["target_definition"] = next(
+                    (
+                        t
+                        for t in self.owner.custom_target_types
+                        if t["key"] == entry["target_class"]
+                    ),
+                    None,
+                )
+        return self.save_entry(entry)
+
+    def delete_entry(self):
+        if not self.editing or not self.delete_button.isEnabled():
+            return False
+        if (
+            QMessageBox.question(
+                self,
+                "删除自定义项",
+                f"从标签库删除「{self.editing['name_zh']}」？已有标注保留。",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            != QMessageBox.Yes
+        ):
+            return False
+        return self.save_entry(None)
+
+    def save_entry(self, entry):
+        if not self.add_button.isEnabled():
+            return False
+        original_key = self.editing["key"] if self.editing else None
+        try:
+            self.owner.change_catalog_entry(
+                "target" if self.kind.currentIndex() else "label", entry, original_key
+            )
         except (ValueError, OSError) as exc:
             self.error.setStyleSheet("color: #b91c1c;")
-            self.error.setText("新增未保存：" + str(exc))
+            self.error.setText("未保存：" + str(exc))
             return False
-        self.definitions = definitions
         self.refresh_list()
-        self.listing.setCurrentRow(self.listing.count() - 1)
+        if entry:
+            for index in range(self.listing.count()):
+                if self.listing.item(index).data(Qt.UserRole)["key"] == entry["key"]:
+                    self.listing.setCurrentRow(index)
+                    break
         self.error.setStyleSheet("color: #166534;")
-        self.error.setText(f"已新增 {entry['name_zh']} / {entry['name_en']}。")
-        self.name_zh.clear()
-        self.name_en.clear()
-        self.key_edited = False
-        self.key.clear()
-        self.definition.clear()
+        self.error.setText("已保存。" if entry else "已删除。")
         return True

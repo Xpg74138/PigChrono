@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
+import sys
+import uuid
 from copy import deepcopy
+from pathlib import Path
 
 from PySide6.QtCore import QEvent, QPointF, QSettings, QSignalBlocker, QSize, Qt, QTimer
-from PySide6.QtGui import QBrush, QFont, QIcon, QKeySequence, QPolygonF
+from PySide6.QtGui import QBrush, QFont, QIcon, QKeySequence, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
     QAbstractButton,
     QApplication,
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QInputDialog,
@@ -30,12 +36,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from annot_pipeline import annotation_store, desktop
+from annot_pipeline import __version__, annotation_store, desktop
 from annot_pipeline import annotations as data
 from annot_pipeline import label_catalog as catalog
 from annot_pipeline import legacy_annotations as legacy
 from annot_pipeline.desktop import find_frame_dir as desktop_find_frame_dir
 from annot_pipeline.desktop_resources import RESOURCES, install_fonts
+from annot_pipeline.disk_io import run_disk_task
 from annot_pipeline.gaze_integration import GazeWorkbenchMixin
 from annot_pipeline.label_manager_ui import LabelManagerDialog
 from annot_pipeline.manual_ui import ManualRelationAnnotatorWindow
@@ -45,6 +52,7 @@ from annot_pipeline.workbench_commands import (
     commit_editor,
     delete_editor_range,
     editor_view,
+    interval_error,
     resize_annotation,
 )
 from annot_pipeline.workbench_theme import (
@@ -75,7 +83,6 @@ class WorkbenchMixin:
         self.annotation_dimension = "posture"
         self._pig_palettes = {}
         self.history = DocumentHistory()
-        self.history_restoring = False
         self.editor_dirty = False
         self._saving_editor = False
         self.target_picking = False
@@ -87,18 +94,24 @@ class WorkbenchMixin:
         self.command_actions = {}
         self._editor_signature = None
         self._layout_busy = False
-        self._ui_settings = None
+        self._ui_settings = (
+            QSettings("PigChrono", "Annotator")
+            if QApplication.platformName() != "offscreen"
+            else None
+        )
+        self._annotation_dirs = {}
         self._timeline_resize = None
         self._playback_panel_updated_at = float("-inf")
         self.custom_label_definitions = []
+        self.custom_target_types = []
+        self._library = catalog.library([])
         self.label_catalog_error = ""
         install_fonts()
         super().__init__(*args, **kwargs)
         self.reload_label_catalog()
         self.setWindowIcon(QIcon(str(RESOURCES / "app.svg")))
         self.setWindowTitle("PigChrono · 猪行为时序标注工作台")
-        if QApplication.platformName() != "offscreen":
-            self._ui_settings = QSettings("PigChrono", "Annotator")
+        if self._ui_settings:
             self._ui_settings.remove("theme")
             self._ui_settings.remove("canvas_dark")
             geometry = self._ui_settings.value("geometry")
@@ -188,7 +201,7 @@ class WorkbenchMixin:
         top.addWidget(menu_button)
         self.label_manager_button = QToolButton()
         self.label_manager_button.setText("标签")
-        self.label_manager_button.setToolTip("标签管理 · Ctrl+L")
+        self.label_manager_button.setToolTip("标签与目标类型管理 · Ctrl+L")
         self.label_manager_button.clicked.connect(lambda: self.open_label_manager())
         top.addWidget(self.label_manager_button)
         self.gaze_button = QToolButton()
@@ -392,7 +405,7 @@ class WorkbenchMixin:
         self.delete_annotation_button.setAutoDefault(False)
         self.delete_annotation_button.setDefault(False)
         self.delete_annotation_button.clicked.connect(self.delete_selected_event)
-        self.delete_annotation_button.setToolTip("删除选中整段 · Ctrl+Z 可撤销")
+        self.delete_annotation_button.setToolTip("Delete 删除选中范围 · Ctrl+Z 可撤销")
         inspection.addWidget(self.editor_buttons)
         self.event_scope_combo = QComboBox()
         self.event_scope_combo.addItem("当前帧标注", "frame")
@@ -446,6 +459,7 @@ class WorkbenchMixin:
         for text, callback in (
             ("打开片段  Ctrl+O", self.choose_and_load_dir),
             ("重新加载当前片段", self.load_selected_dir),
+            ("更改标注保存目录…", self.choose_annotation_directory),
             ("标签管理  Ctrl+L", self.open_label_manager),
             ("导出标注 JSON", self.export_annotations_json),
             ("导出合并 CSV", self.export_current_csv),
@@ -453,6 +467,113 @@ class WorkbenchMixin:
             ("快捷键  F1", self.show_shortcuts),
         ):
             self.file_menu.addAction(text, callback)
+        self.restore_directory_action = self.file_menu.addAction(
+            "恢复片段原标注目录", self.restore_annotation_directory
+        )
+        self.restore_directory_action.setVisible(False)
+        self.copy_error_action = self.file_menu.addAction(
+            "复制最近错误详情", lambda: QApplication.clipboard().setText(self.last_error_details)
+        )
+        self.copy_error_action.setVisible(False)
+
+    def _directory_key(self):
+        # Separately recorded cameras may have identical clip names.
+        identity = os.path.normcase(str(self.frame_dir)).encode("utf-8", "surrogatepass")
+        return "annotationDirs/" + hashlib.sha256(identity).hexdigest()
+
+    def annotation_directory(self):
+        key = self._directory_key()
+        saved = (
+            self._ui_settings.value(key) if self._ui_settings else self._annotation_dirs.get(key)
+        )
+        return Path(saved) if saved else self.frame_dir.parent
+
+    def _remember_directory(self, directory):
+        key = self._directory_key()
+        if self._ui_settings:
+            if directory is None:
+                self._ui_settings.remove(key)
+            else:
+                self._ui_settings.setValue(key, str(directory))
+            self._ui_settings.sync()
+        else:
+            self._annotation_dirs[key] = directory
+
+    def choose_annotation_directory(self):
+        if not self.frame_dir or self.annotation_load_error:
+            self.set_status("请先成功载入片段及原标注。")
+            return
+        self.pause_playback_for_edit()
+        self.editor_autosave_timer.stop()
+        directory = QFileDialog.getExistingDirectory(
+            self,
+            "为当前片段选择可写目录，保留原标注",
+            "",
+            QFileDialog.ShowDirsOnly | QFileDialog.DontResolveSymlinks,
+        )
+        if directory:
+            self.change_annotation_directory(Path(directory))
+        else:
+            self.schedule_editor_autosave()
+
+    def change_annotation_directory(self, directory):
+        if not self.frame_dir or self.annotation_load_error:
+            return False
+        target = directory / self.output_path.name
+        if target == self.output_path:
+            self.set_status("当前已使用此保存目录。")
+            self.schedule_editor_autosave()
+            return False
+        try:
+            # Copy the last committed state first. Keep drafts, undo history and
+            # the previous destination intact until the copy has succeeded.
+            run_disk_task(
+                self,
+                "正在复制标注…",
+                annotation_store.write_checked,
+                target,
+                self.annotation_document,
+                None,
+                False,
+            )
+        except (OSError, ValueError) as exc:
+            self.set_status(f"更改保存目录失败，原标注未变：{exc}")
+            return False
+        self.output_path = target
+        self.annotation_file_exists = True
+        self._remember_directory(directory if directory != self.frame_dir.parent else None)
+        self.update_clip_title()
+        if self.editor_dirty and self.inline_editor.row.get("event_id"):
+            if not self.save_inline_edit():
+                return False
+        if self.pending_start:
+            self.error_latched = ""
+            self.set_status("已切换保存目录，起点已保留。按 ] 保存本段。")
+        else:
+            self.set_status(f"已保存至 {target}")
+        return True
+
+    def restore_annotation_directory(self):
+        if not self.frame_dir or self.pending_start or self.editor_dirty:
+            self.set_status("请先完成或取消当前编辑。")
+            return
+        if self.gaze and self.gaze.session:
+            self.set_status("请先结束眼动记录。")
+            return
+        if (
+            QMessageBox.question(
+                self,
+                "恢复原标注目录",
+                f"将重新载入帧目录旁的标注。另存文件会保留，内容不会合并。\n{self.output_path}",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            != QMessageBox.Yes
+        ):
+            return
+        self._remember_directory(None)
+        self.path_input.setText(str(self.frame_dir))
+        self.load_selected_dir()
 
     def label_catalog_path(self):
         return self.workspace_root / "label_catalog.json"
@@ -464,20 +585,22 @@ class WorkbenchMixin:
         return (self.label_spec(key) or {}).get("name_zh", data.LABELS.get(key, key or "未选标签"))
 
     def reload_label_catalog(self):
-        embedded = [
-            catalog.row_definition(r)
-            for r in self.events + self.partial_events
-            if r.get("label_definition")
-        ]
+        embedded = catalog.embedded_definitions(self.events + self.partial_events)
         try:
-            definitions = catalog.merge_definitions(
-                catalog.read_catalog(self.label_catalog_path()), embedded
-            )
+            self._library = catalog.read_library(self.label_catalog_path())
             self.label_catalog_error = ""
         except (ValueError, OSError) as exc:
+            self._library = catalog.library([])
             self.label_catalog_error = str(exc)
-            definitions = catalog.merge_definitions(embedded)
-        self.custom_label_definitions = definitions
+        definitions = {d["key"]: d for d in self._library["labels"]}
+        targets = {t["key"]: t for t in self._library["target_types"]}
+        for item in embedded:
+            if item["key"] not in self._library["removed_labels"]:
+                definitions.setdefault(item["key"], item)
+                if target := item.get("target_definition"):
+                    targets.setdefault(target["key"], target)
+        self.custom_label_definitions = list(definitions.values())
+        self.custom_target_types = list(targets.values())
         if self.workbench_ready:
             self.refresh_label_options()
 
@@ -491,19 +614,73 @@ class WorkbenchMixin:
         self.update_annotation_context()
 
     def add_custom_label(self, entry):
+        self.change_catalog_entry("label", entry)
+
+    def change_catalog_entry(self, kind, entry, original_key=None):
         if self.pending_start:
-            raise ValueError("请先结束区间并停止当前任务，再新增标签。")
+            raise ValueError("请先结束区间，再管理标签。")
         if self.label_catalog_error:
             raise ValueError(self.label_catalog_error)
-        entry = catalog.validate_new_definition(entry)
-        if self.label_spec(entry["key"]):
-            raise ValueError("英文标识已存在。")
-        current = catalog.read_catalog(self.label_catalog_path())
-        updated = catalog.merge_definitions(current, self.custom_label_definitions, [entry])
-        catalog.write_catalog(self.label_catalog_path(), updated, expected=current)
-        self.custom_label_definitions = updated
+        labels = deepcopy(self.custom_label_definitions)
+        targets = deepcopy(self.custom_target_types)
+        removed = set(self._library["removed_labels"])
+        entries = targets if kind == "target" else labels
+        old = next((d for d in entries if d["key"] == original_key), None)
+        if original_key and (not old or (entry and entry["key"] != original_key)):
+            raise ValueError("标识不可修改，请重新选择。")
+        if not old and (not entry or any(d["key"] == entry["key"] for d in entries)):
+            raise ValueError("英文标识已存在或无效。")
+        if kind == "target":
+            if entry:
+                entry = catalog.validate_target(entry)
+                pig_labels = self.config.get("annotation", {}).get("pig_labels", [])
+                if entry["key"] in {p.strip().casefold() for p in pig_labels}:
+                    raise ValueError("目标类型不能与猪只类别重复。")
+            if old and not entry:
+                payload = desktop.read_json(self.facility_path()) or {}
+                facilities = (
+                    self.facilities
+                    + self.facility_drafts
+                    + [
+                        f
+                        for c in payload.get("cameras", {}).values()
+                        for f in c.get("facilities", [])
+                    ]
+                )
+                if any(f["class"] == original_key for f in facilities):
+                    raise ValueError("该类型仍有设施实例，请先移除或修改设施。")
+                if any(d["target_class"] == original_key for d in labels):
+                    raise ValueError("该目标类型仍被行为标签引用，请先修改或删除相关标签。")
+            if old and entry:
+                for label in labels:
+                    if label["target_class"] == original_key:
+                        label.update(target_definition=entry, revision=uuid.uuid4().hex)
+        else:
+            if old and self.editor_dirty and self.inline_editor.label.currentData() == original_key:
+                raise ValueError("请先完成或取消正在编辑的标注。")
+            if entry:
+                entry = catalog.validate_new_definition(entry)
+                if old and old["dimension"] != entry["dimension"]:
+                    raise ValueError("已保存标签不能切换姿态和行为类型。")
+                if old or entry["key"] in removed:
+                    entry["revision"] = uuid.uuid4().hex
+            elif old:
+                removed.add(original_key)
+        if old and entry:
+            entries[entries.index(old)] = entry
+        elif old:
+            entries.remove(old)
+        else:
+            entries.append(entry)
+        updated = catalog.library(labels, targets, removed)
+        catalog.write_library(self.label_catalog_path(), updated, expected=self._library)
+        self._library = updated
+        self.custom_label_definitions = updated["labels"]
+        self.custom_target_types = updated["target_types"]
+        if kind == "target" and self.frames:
+            self.refresh_facility_views()
         self.refresh_label_options()
-        self.set_status(f"已新增 {entry['name_zh']} / {entry['name_en']}；可在右侧标签列表选择。")
+        self.set_status("目标类型已保存。" if kind == "target" else "标签库已保存。")
 
     def open_label_manager(self, dimension=None):
         if self.pending_start:
@@ -518,14 +695,8 @@ class WorkbenchMixin:
         self.update_playback_controls()
         self.reload_label_catalog()
         dialog = LabelManagerDialog(
-            self,
-            self.custom_label_definitions,
-            self.add_custom_label,
-            dimension if dimension in DIMENSION_LABELS else self.annotation_dimension,
+            self, dimension if dimension in DIMENSION_LABELS else self.annotation_dimension
         )
-        if self.label_catalog_error:
-            dialog.error.setText("标签库读取失败：" + self.label_catalog_error)
-            dialog.add_button.setEnabled(False)
         self._label_manager = dialog
         dialog.show()
         return dialog
@@ -781,7 +952,8 @@ class WorkbenchMixin:
             if row
             else "— 未标注"
         )
-        label = self.label_name(value).replace("（含走动）", "")
+        label = (fields.get("label_definition") or {}).get("name_zh", self.label_name(value))
+        label = label.replace("（含走动）", "")
         if dimension == "relation" and value and (fields.get("state") != "present"):
             label += " · " + data.STATE_LABELS.get(fields.get("state"), "判断待填")
         summary = f"{name} · {label} | {status}"
@@ -804,15 +976,11 @@ class WorkbenchMixin:
         """Emphasize the next valid action without using class/identity colours."""
         if not self.workbench_ready:
             return
-        fields = self.inline_editor.fields()
-        value = (
-            fields.get("posture")
-            if fields.get("dimension") == "posture"
-            else fields.get("predicate")
-        )
+        error = interval_error(self.inline_editor.fields())
         pending = bool(self.pending_start)
         busy = bool(self._timeline_resize)
-        can_start = bool(self.frames and fields.get("subject_id") and value) and (not busy)
+        can_start = bool(self.frames) and not error and not busy
+        self.start_button.setToolTip(error or "开始区间 · [")
         self.start_button.setEnabled(can_start and (not pending))
         self.end_button.setEnabled(pending and (not busy))
         self.clear_button.setEnabled(pending and (not busy))
@@ -1501,7 +1669,9 @@ class WorkbenchMixin:
     def object_display_color(self, obj):
         if obj["label"] == "pig":
             return self.pig_color(obj["instance_id"])
-        return CATEGORY_COLORS["drinking_from" if obj["label"] == "drinker" else "feeding_from"]
+        if obj["label"] in {"feeder", "drinker"}:
+            return CATEGORY_COLORS["drinking_from" if obj["label"] == "drinker" else "feeding_from"]
+        return catalog.category_color(obj["label"])
 
     def selected_annotation(self):
         if self.workbench_ready and (not self.tools_dialog.isVisible()):
@@ -1527,10 +1697,18 @@ class WorkbenchMixin:
 
     def update_clip_title(self):
         text = self.frame_dir.name if self.frame_dir else "未打开片段"
+        separate = bool(
+            self.frame_dir and self.output_path and self.output_path.parent != self.frame_dir.parent
+        )
+        if separate:
+            text = "另存 · " + text
+        if hasattr(self, "restore_directory_action"):
+            self.restore_directory_action.setVisible(separate)
         self.clip_title.setText(
             self.clip_title.fontMetrics().elidedText(text, Qt.ElideMiddle, self.clip_title.width())
         )
         self.clip_title.setToolTip(str(self.frame_dir or ""))
+        self.save_indicator.setToolTip(str(self.output_path or ""))
 
     def set_status(self, text):
         super().set_status(text)
@@ -1538,6 +1716,16 @@ class WorkbenchMixin:
             return
         if any(word in text for word in ("失败", "未保存", "禁止覆盖")):
             self.error_latched = text
+            self.last_error_details = "\n".join(
+                (
+                    f"PigChrono {__version__} · {sys.platform} · {Path(sys.executable).anchor}",
+                    f"选择路径  {self.path_input.text()}",
+                    f"当前片段  {self.frame_dir or '—'}",
+                    f"标注文件  {self.output_path or '—'}",
+                    text,
+                )
+            )
+            self.copy_error_action.setVisible(True)
             self.save_indicator.setText("! 操作失败")
         elif "已保存" in text or "已撤销" in text or "已重做" in text:
             self.error_latched = ""
@@ -1562,6 +1750,9 @@ class WorkbenchMixin:
                 self.play_timer.stop()
                 return
         super().seek_seconds(seconds)
+        if self.workbench_ready and self.frames and self.frame_spin.value() != self.frame_index + 1:
+            with QSignalBlocker(self.frame_spin):
+                self.frame_spin.setValue(self.frame_index + 1)
 
     def load_selected_dir(self):
         if self.workbench_ready:
@@ -1576,20 +1767,17 @@ class WorkbenchMixin:
             self.history.clear()
             self.editor_dirty = False
             self.target_picking = False
-            self.error_latched = ""
+            if not self.annotation_load_error:
+                self.error_latched = ""
             self.frame_model.reset()
             self.canvas.fit()
             self.sync_editor(force=True)
             self.update_history_controls()
 
     def write_all_events(self, events):
-        before = deepcopy(self.annotation_document)
-        if self.workbench_ready and (not self.history_restoring) and self.frame_dir:
-            path = self.paths()["annotations"]
-            if path.exists() and annotation_store.read(path) != before:
-                raise ValueError("标注文件已被其他程序修改，请重新载入后编辑，避免覆盖。")
+        before = self.annotation_document
         super().write_all_events(events)
-        if self.workbench_ready and (not self.history_restoring) and before:
+        if self.workbench_ready and before:
             self.history.record(before, self.annotation_document)
             self.update_history_controls()
 
@@ -1617,9 +1805,7 @@ class WorkbenchMixin:
         if target is None:
             return False
         try:
-            if annotation_store.read(self.paths()["annotations"]) != self.annotation_document:
-                raise ValueError("文件已被其他程序修改，请重新载入。")
-            annotation_store.write(self.paths()["annotations"], target)
+            self.persist_annotations(target)
         except (OSError, ValueError) as exc:
             self.set_status("撤销/重做失败：" + str(exc))
             return False
@@ -1631,6 +1817,9 @@ class WorkbenchMixin:
         return True
 
     def delete_selected_event(self):
+        if self.pending_start or self._timeline_resize:
+            self.set_status("请先结束或取消当前区间操作。")
+            return False
         self.pause_playback_for_edit()
         self.editor_autosave_timer.stop()
         row = self.inline_editor.row
@@ -1753,7 +1942,13 @@ class WorkbenchMixin:
         if self._timeline_resize:
             self.set_status("请先结束当前任务或时间轴调整。")
             return False
+        if not self.frames:
+            self.set_status("请先打开片段。")
+            return False
         self.pause_playback_for_edit()
+        if error := interval_error(self.inline_editor.fields()):
+            self.set_status(error)
+            return False
         if (
             self.editor_dirty
             and self.inline_editor.row.get("event_id")
@@ -1767,8 +1962,8 @@ class WorkbenchMixin:
             if fields.get("dimension") == "posture"
             else fields.get("predicate")
         )
-        if not value or not fields.get("subject_id"):
-            self.set_status("请先选择主体和标签，再标记区间开始。")
+        if error := interval_error(fields):
+            self.set_status(error)
             return False
         self.play_timer.stop()
         frame = self.frame_index + 1
@@ -1785,8 +1980,8 @@ class WorkbenchMixin:
                 camera_id=self.camera_id_value,
                 notes=self.inline_editor.notes.toPlainText().strip(),
             )
-            pixmap = self.get_base_pixmap(self.frame_index)
-            facilities = self.facilities_at_frame(frame, pixmap.width(), pixmap.height())
+            size = self.frame_image_size(self.frame_index)
+            facilities = self.facilities_at_frame(frame, size.width(), size.height())
             data.validate_event(
                 pending, set(self.track_summary), facilities, self.duration_seconds()
             )
@@ -1811,6 +2006,9 @@ class WorkbenchMixin:
         pending = deepcopy(self.pending_start)
         if not pending:
             self.set_status("请先选类别并按 [ 开始区间。")
+            return False
+        if error := interval_error(pending.get("_completion", {})):
+            self.set_status(error + "请取消后重新开始。")
             return False
         self.play_timer.stop()
         self.update_playback_controls()
@@ -1898,6 +2096,16 @@ class WorkbenchMixin:
     def refresh_playback_frame(self, *, force=False):
         if not self.workbench_ready:
             return super().refresh_playback_frame(force=force)
+        if not self.play_timer.isActive() and self.frame_index in self.preview_pixmap_frames:
+            # Keep the preview available to paint events during a slow full-size read.
+            index = self.frame_index
+            try:
+                image = run_disk_task(
+                    self, "正在恢复原图…", desktop.load_qimage, self.frames[index]
+                )
+                self.cache_base_pixmap(index, QPixmap.fromImage(image))
+            except OSError as exc:
+                self.set_status(f"原图读取失败，保留预览：{exc}")
         now = desktop.monotonic()
         if force or not self.play_timer.isActive() or now - self._playback_panel_updated_at >= 0.15:
             self._playback_panel_updated_at = now
@@ -1975,7 +2183,7 @@ class WorkbenchMixin:
                     except OSError:
                         continue
                     if directory:
-                        found[directory.resolve()] = directory
+                        found[desktop.clip_directory(directory)] = directory
             if self.frame_dir in found and len(found) > 1:
                 candidates = sorted(found)
                 break
@@ -2071,6 +2279,8 @@ class WorkbenchMixin:
             ("Ctrl+0", "原始100%", self.canvas.one_to_one, False),
             ("[", "标记开始", self.mark_start, False),
             ("]", "标记结束", self.mark_end, False),
+            ("Ctrl+[", "标记开始（输入框内）", self.mark_start, True),
+            ("Ctrl+]", "标记结束（输入框内）", self.mark_end, True),
             ("Backspace", "清除待结束", self.clear_pending, False),
             ("Delete", "删除选中范围", self.delete_selected_event, False),
             ("F2", "编辑选中标注", self.edit_selected_event, False),
@@ -2094,7 +2304,7 @@ class WorkbenchMixin:
             bind(key, title, callback, global_key)
         for index, label in enumerate(LABEL_KEYS, 1):
             bind(str(index), data.LABELS[label], lambda label=label: self.assign_label(label))
-        bind("0", "清空标签为null", lambda: self.inline_editor.label.setCurrentIndex(0))
+        bind("0", "取消标签修改", self.reset_inline_edit)
         for key, title, callback in (
             ("@json", "导出标注JSON", self.export_annotations_json),
             ("@csv", "导出合并CSV", self.export_current_csv),
@@ -2196,6 +2406,21 @@ class WorkbenchMixin:
                 self.set_hand(True)
             return True
         key = QKeySequence(event.keyCombination()).toString(QKeySequence.PortableText)
+        # Qt serializes Delete as "Del". A closed, non-editable combo keeps
+        # keyboard focus after a selection but must not swallow interval commands.
+        if not event.modifiers():
+            key = {Qt.Key_Delete: "Delete", Qt.Key_BracketLeft: "[", Qt.Key_BracketRight: "]"}.get(
+                event.key(), key
+            )
+        if key in {"[", "]", "Ctrl+[", "Ctrl+]", "Delete"}:
+            if QApplication.activePopupWidget() or getattr(self, "_ime_active", False):
+                return super().eventFilter(obj, event)
+            if not writing_text or (key in {"[", "]"} and isinstance(focus, QSpinBox)):
+                text_input = False
+            if event.isAutoRepeat() and not text_input:
+                return True
+        elif key in {"Return", "Enter"} and self.pending_start and not writing_text:
+            text_input = False
         if (
             not text_input
             and event.text() in "0123456789"

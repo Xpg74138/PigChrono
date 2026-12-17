@@ -16,6 +16,8 @@ from pathlib import Path
 from PIL import Image
 
 from annot_pipeline.annotations import atomic_json
+from annot_pipeline.clip_io import clip_directory
+from annot_pipeline.label_catalog import validate_target
 
 FACILITY_CLASSES = {
     "feeder": "feeder",
@@ -34,7 +36,14 @@ FACILITY_CLASSES = {
 
 
 def facility_class(shape: dict) -> str | None:
-    return FACILITY_CLASSES.get(str(shape.get("label", "")).strip().casefold())
+    label = str(shape.get("label", "")).strip().casefold()
+    if label in FACILITY_CLASSES:
+        return FACILITY_CLASSES[label]
+    attrs = shape.get("attributes")
+    spec = attrs.get("target_definition") if isinstance(attrs, dict) else None
+    if spec and shape.get("fixed_facility") and validate_target(spec)["key"] == label:
+        return label
+    return None
 
 
 def instance_id(shape: dict) -> str:
@@ -172,6 +181,8 @@ def read_facilities(payload: dict, width: int, height: int, camera_id: str) -> l
             },
         )
         facility.setdefault("source_shape_indices", []).append(shape_index)
+        if category not in FACILITY_CLASSES:
+            facility["target_definition"] = validate_target(attrs["target_definition"])
         if shape.get("shape_type") == "rectangle":
             facility["box"] = box
         elif shape.get("shape_type") == "polygon" and len(coords) >= 3:
@@ -205,8 +216,11 @@ def validate_templates(facilities: list[dict]) -> list[dict]:
     names = set()
     for f in confirmed:
         name = str(f.get("instance_id", "")).strip()
-        if not name or ":" in name or name in names or f.get("class") not in {"feeder", "drinker"}:
+        if not name or ":" in name or name in names:
             raise ValueError("设施类别或实例 ID 无效 / 重复。")
+        if f.get("class") not in {"feeder", "drinker"}:
+            if validate_target(f.get("target_definition"))["key"] != f.get("class"):
+                raise ValueError("设施类别与目标定义不匹配。")
         f["instance_id"] = name
         names.add(name)
         try:
@@ -214,18 +228,6 @@ def validate_templates(facilities: list[dict]) -> list[dict]:
         except ValueError as exc:
             raise ValueError(f"设施 {name}：{exc}") from exc
     return confirmed
-
-
-def _fixed(shape: dict, camera_id: str) -> bool:
-    attrs, flags = shape.get("attributes") or {}, shape.get("flags") or {}
-    return (
-        bool(
-            shape.get("fixed_facility")
-            or attrs.get("fixed_facility")
-            or flags.get("fixed_facility")
-        )
-        and shape.get("camera_id", attrs.get("camera_id", camera_id)) == camera_id
-    )
 
 
 def _shapes(template: dict, group_id: int, camera_id: str, base: dict | None) -> list[dict]:
@@ -252,6 +254,8 @@ def _shapes(template: dict, group_id: int, camera_id: str, base: dict | None) ->
             fixed_facility=True,
         )
         shape.setdefault("description", "")
+        if template.get("target_definition"):
+            shape["attributes"]["target_definition"] = template["target_definition"]
         shape.setdefault("difficult", False)
         result.append(shape)
     return result
@@ -261,7 +265,7 @@ def _atomic_bytes(path: Path, raw: bytes) -> None:
     name = None
     try:
         with tempfile.NamedTemporaryFile(
-            "wb", dir=path.parent, prefix=f".{path.name}.", delete=False
+            "wb", dir=path.parent, prefix=".pigchrono-", delete=False
         ) as fh:
             name = fh.name
             fh.write(raw)
@@ -288,6 +292,8 @@ def propagate_facilities(
     facilities: list[dict],
     camera_id: str,
     progress: Callable[[int, int], None] | None = None,
+    *,
+    removed: frozenset[tuple[str, str]] = frozenset(),
 ) -> PropagationResult:
     """Preflight the entire clip, back up exact bytes, then atomically update each JSON.
 
@@ -296,12 +302,12 @@ def propagate_facilities(
     the manifest/backup; on a write error, changed files are rolled back when unchanged
     by another writer. No files outside the explicit image list are considered.
     """
-    templates = validate_templates(facilities)
+    templates = validate_templates(facilities) if facilities or not removed else []
     if not images:
         raise ValueError("没有可同步的帧。")
-    directory = images[0].parent.resolve()
+    directory = clip_directory(images[0].parent)
     if len({p.stem for p in images}) != len(images) or any(
-        p.parent.resolve() != directory for p in images
+        p.parent != images[0].parent for p in images
     ):
         raise ValueError("帧列表存在重名或跨目录，无法确定对应 JSON。")
     snapshots = []
@@ -388,18 +394,22 @@ def propagate_facilities(
                 preserved.append(shape)
                 continue
             name = resolved.get(index, instance_id(shape))
+            if (name, facility_class(shape)) in removed:
+                continue
             if name in template_ids:
                 template = next(f for f in templates if f["instance_id"] == name)
                 if facility_class(shape) != template["class"]:
                     raise ValueError(f"{target.name} 中设施 {name} 的类别冲突，未修改任何标注。")
                 bases[name] = shape
-            elif not _fixed(shape, camera_id):
+            else:
                 preserved.append(shape)
         for f in templates:
             preserved.extend(
                 _shapes(f, groups[f["instance_id"]], camera_id, bases.get(f["instance_id"]))
             )
         payload["shapes"] = preserved
+        if raw is None and not templates:
+            continue
         if raw is None and version:
             payload["version"] = version
         if payload != original:
@@ -410,6 +420,7 @@ def propagate_facilities(
     backup = directory.parent / f"{directory.name}__facility_backups" / uuid.uuid4().hex[:12]
     backup.mkdir(parents=True)
     manifest = {"status": "prepared", "camera_id": camera_id, "facilities": templates, "files": []}
+    manifest["removed"] = sorted(removed)
     for target, raw, updated in plans:
         saved = backup / target.name
         if raw is not None:

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from annot_pipeline import label_catalog as catalog
+from annot_pipeline.clip_io import legacy_exists
 
 POSTURES = [
     ("lateral_lying", "侧卧"),
@@ -82,7 +83,7 @@ def atomic_text(path: Path, text: str) -> None:
             encoding="utf-8",
             newline="",
             dir=path.parent,
-            prefix=f".{path.name}.",
+            prefix=".pigchrono-",
             delete=False,
         ) as fh:
             name = fh.name
@@ -113,7 +114,7 @@ def write_events(path: Path, rows: list[dict], dimension: str) -> None:
 
 
 def load_events(path: Path, dimension: str) -> list[dict]:
-    if not path.exists():
+    if not legacy_exists(path):
         return []
     with path.open(encoding="utf-8-sig", newline="") as fh:
         rows = list(csv.DictReader(fh))
@@ -366,6 +367,11 @@ def facility_objects(facilities: list[dict], width: int, height: int) -> list[di
             {
                 "instance_id": f"facility:{facility['instance_id']}",
                 "label": facility["class"],
+                **(
+                    {"target_definition": facility["target_definition"]}
+                    if facility.get("target_definition")
+                    else {}
+                ),
                 "box": facility["box"],
                 "polygon": facility.get("polygon"),
                 "polygons": facility.get("polygons"),

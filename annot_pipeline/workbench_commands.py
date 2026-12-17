@@ -85,6 +85,19 @@ def editor_view(window, row=None):
     )
 
 
+def interval_error(fields):
+    """Required for a new interval. A relation's target may still be unknown."""
+    if not fields.get("subject_id"):
+        return "请先选择主体猪只。"
+    dimension = fields.get("dimension")
+    key = {"posture": "posture", "relation": "predicate"}.get(dimension)
+    if not key or not fields.get(key):
+        return "请先选择姿态或行为标签。"
+    if dimension == "relation" and fields.get("state") not in data.STATE_LABELS:
+        return "请选择行为判断。"
+    return ""
+
+
 def commit_editor(window):
     editor = window.inline_editor
     if not window.frames:
@@ -93,12 +106,16 @@ def commit_editor(window):
         raise ValueError("请先结束区间、停止任务并等待当前写入完成。")
     original = editor.row
     fields = editor.fields()
-    if not original.get("event_id") and (not fields.get("subject_id")):
-        raise ValueError("请先选择猪只或已有标注。")
+    if not original.get("event_id") and (error := interval_error(fields)):
+        raise ValueError(error)
     first, last = editor.bounds()
     whole = editor.scope.currentData() == "segment"
     saved = window.event_row(original.get("event_id", ""))
     original_fields = editor_view(window, saved or original)["_completion"]
+    if original.get("event_id") and original_fields.get("dimension") == fields["dimension"]:
+        for key in ("posture", "predicate", "state"):
+            if original_fields.get(key) and not fields.get(key):
+                raise ValueError("标签和行为判断不能清空。要移除标注，请选中区间按 Delete。")
     notes = editor.notes.toPlainText().strip()
     if (
         original.get("event_id")
@@ -120,8 +137,8 @@ def commit_editor(window):
         notes=notes,
     )
     candidate["source"] = "manual_correction" if original.get("event_id") else "manual"
-    pixmap = window.get_base_pixmap(window.frame_index)
-    facilities = window.facilities_at_frame(first, pixmap.width(), pixmap.height())
+    size = window.frame_image_size(window.frame_index)
+    facilities = window.facilities_at_frame(first, size.width(), size.height())
     pig_ids = set(window.track_summary) | {r.track_id for r in window.visible_tracks()}
     data.validate_event(candidate, pig_ids, facilities, window.duration_seconds())
     complete, partial = (list(window.events), list(window.partial_events))

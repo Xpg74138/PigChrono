@@ -11,6 +11,7 @@ from pathlib import Path
 
 from annot_pipeline import annotations as data
 from annot_pipeline import label_catalog as catalog
+from annot_pipeline.clip_io import file_path, legacy_exists, retry_sharing_errors
 
 SCHEMA_VERSION = "pig-annotations/1.0"
 NUMBERS = {
@@ -39,7 +40,7 @@ def paths(prefix: Path) -> dict[str, Path]:
 
 
 def read_csv(path: Path) -> list[dict]:
-    if not path.exists():
+    if not legacy_exists(path):
         return []
     with path.open(encoding="utf-8-sig", newline="") as handle:
         reader = csv.DictReader(handle)
@@ -129,9 +130,7 @@ def validate(document: dict) -> None:
     validate_records(document["legacy_behaviors"], fps)
     ids = set()
     rows = events(document)
-    catalog.merge_definitions(
-        [catalog.row_definition(row) for row in rows if row.get("label_definition")]
-    )
+    catalog.embedded_definitions(rows)
     for row in rows:
         event_id = row.get("event_id")
         if not event_id or event_id in ids:
@@ -220,7 +219,7 @@ def build(
 
 
 def read(path: Path) -> dict:
-    with path.open(encoding="utf-8-sig") as handle:
+    with file_path(path).open(encoding="utf-8-sig") as handle:
         document = json.load(handle)
     validate(document)
     return document
@@ -231,20 +230,50 @@ def write(path: Path, document: dict) -> None:
     # Serialize before touching the destination. Reject NaN, unsupported objects,
     # etc. instead of replacing an existing human annotation with partial data.
     payload = json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
-    data.atomic_text(path, payload)
+    data.atomic_text(file_path(path), payload)
 
 
+@retry_sharing_errors
+def write_checked(path, document, previous, existed):
+    # A sharing violation may happen during replace. Recheck the original
+    # document on every attempt in case another writer used the interval.
+    try:
+        current = read(path)
+    except FileNotFoundError:
+        if existed:
+            raise ValueError("标注文件已被其他程序移除，请重新载入。") from None
+    else:
+        if previous is None:
+            raise ValueError("所选目录已有同名标注，请选择其他目录。")
+        if current != previous:
+            raise ValueError("标注文件已被其他程序修改，请重新载入后编辑，避免覆盖。")
+    write(path, document)
+
+
+@retry_sharing_errors
 def load_clip(
-    prefix: Path, *, camera_id="default", fps=25.0, frame_count=0, frames_directory=""
+    prefix: Path,
+    *,
+    camera_id="default",
+    fps=25.0,
+    frame_count=0,
+    frames_directory="",
+    require_existing=False,
 ) -> tuple[dict, bool]:
-    source = paths(prefix)
-    if source["annotations"].exists():
+    source = {key: file_path(path) for key, path in paths(prefix).items()}
+    try:
         document = read(source["annotations"])
+    except FileNotFoundError:
+        if require_existing:
+            raise ValueError(
+                f"找不到另存的标注 {source['annotations']}。请接回数据盘或从文件菜单恢复原目录。"
+            ) from None
+    else:
         if document.get("clip_id") != prefix.name:
             raise ValueError("统一标注 JSON 的片段 ID 与目录不一致。")
         return document, True
     metadata = {}
-    if source["meta"].exists():
+    if legacy_exists(source["meta"]):
         with source["meta"].open(encoding="utf-8-sig") as handle:
             metadata = json.load(handle)
         if not isinstance(metadata, dict):
@@ -257,7 +286,7 @@ def load_clip(
     fps = next(iter(fps_values)) if len(fps_values) == 1 else metadata.get("fps", fps)
     camera_id = next(iter(cameras)) if len(cameras) == 1 else metadata.get("camera_id", camera_id)
     corrections = []
-    if source["manual_corrections"].exists():
+    if legacy_exists(source["manual_corrections"]):
         with source["manual_corrections"].open(encoding="utf-8-sig") as handle:
             corrections = json.load(handle).get("corrections", [])
     return build(

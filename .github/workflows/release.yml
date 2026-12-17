@@ -48,8 +48,15 @@ jobs:
           scope = {}
           exec(pathlib.Path('annot_pipeline/__init__.py').read_text(), scope)
           assert scope['__version__'] == version, 'Application/package version mismatch'
+          installer = pathlib.Path('packaging/windows.iss').read_text()
+          assert f'#define AppVersion "{version}"' in installer, 'Windows version mismatch'
           with open(os.environ['GITHUB_OUTPUT'], 'a') as stream:
               stream.write(f'version={version}\ntag=v{version}\n')
+      - name: Check release destination
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: python scripts/check_release.py
 
   build:
     needs: plan
@@ -113,6 +120,9 @@ jobs:
 
   publish:
     needs: [plan, build]
+    concurrency:
+      group: publish-${{ needs.plan.outputs.tag }}
+      cancel-in-progress: false
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -148,10 +158,13 @@ jobs:
           (root / 'SHA256SUMS.txt').write_text(''.join(lines), encoding='utf-8')
       - name: Publish GitHub Release
         run: |
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            echo "Release already exists; refusing to replace published assets."
-            exit 1
-          fi
+          python scripts/check_release.py
           gh release create "$RELEASE_TAG" release-assets/* \
             --target "$GITHUB_SHA" --title "PigChrono $RELEASE_TAG" \
             --notes-file "docs/releases/${RELEASE_TAG}.md" --latest
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases"
+          echo "## [PigChrono $RELEASE_TAG]($url/tag/$RELEASE_TAG)" >> "$GITHUB_STEP_SUMMARY"
+          for file in release-assets/*; do
+            name="$(basename "$file")"
+            echo "- [$name]($url/download/$RELEASE_TAG/$name)" >> "$GITHUB_STEP_SUMMARY"
+          done

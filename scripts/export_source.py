@@ -23,6 +23,7 @@ FILES = {
     "configs/facilities.example.json",
     "scripts/build_desktop.py",
     "scripts/build_windows_installer.ps1",
+    "scripts/check_release.py",
     "scripts/convert_annotations_json.py",
     "scripts/create_demo.py",
     "scripts/export_source.py",

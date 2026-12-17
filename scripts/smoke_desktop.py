@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+from contextlib import contextmanager
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -17,14 +18,41 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts.create_demo import create_demo
 
 
+@contextmanager
+def data_drive(root: Path, program: Path):
+    """Keep test data on a different Windows drive from the installed app."""
+    if sys.platform != "win32" or root.drive.lower() != program.drive.lower():
+        yield root
+        return
+    import ctypes
+
+    used = ctypes.windll.kernel32.GetLogicalDrives()
+    for letter in reversed("DEFGHIJKLMNOPQRSTUVWXYZ"):
+        if used & (1 << (ord(letter) - ord("A"))):
+            continue
+        drive = letter + ":"
+        subprocess.run(["subst", drive, str(root)], check=True)
+        try:
+            yield Path(drive + "/")
+        finally:
+            subprocess.run(["subst", drive, "/D"], check=True)
+        return
+    raise RuntimeError("No unused drive letter for the Windows install test")
+
+
 def smoke_desktop(program: Path) -> dict:
     version = tomllib.loads(
         (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
     )["project"]["version"]
-    with tempfile.TemporaryDirectory(prefix="pigchrono-smoke-") as temporary:
-        root = Path(temporary)
-        frames = create_demo(root / "frames", 12)
-        config, result_path = root / "manual.json", root / "result.json"
+    program = program.resolve()
+    with (
+        tempfile.TemporaryDirectory(prefix="pigchrono-smoke-") as temporary,
+        data_drive(Path(temporary).resolve(), program) as drive,
+    ):
+        root = Path(temporary).resolve()
+        create_demo(root / "测试 片段", 12)
+        frames = drive / "测试 片段"
+        config, result_path = root / "manual.json", drive / "result.json"
         config.write_text(
             json.dumps(
                 {
@@ -38,7 +66,7 @@ def smoke_desktop(program: Path) -> dict:
         )
         process = subprocess.run(
             [
-                str(program.resolve()),
+                str(program),
                 "--smoke-test",
                 "--smoke-test-output",
                 str(result_path),
@@ -67,6 +95,9 @@ def smoke_desktop(program: Path) -> dict:
         result = json.loads(result_path.read_text(encoding="utf-8"))
         if not result.get("ok") or result.get("frames") != 12 or result.get("version") != version:
             raise RuntimeError(f"Unexpected application smoke result: {result}")
+        expected = drive / (frames.name + "__annotations.json")
+        if Path(result["frame_dir"]) != frames or Path(result["annotation_path"]) != expected:
+            raise RuntimeError(f"Application changed the selected data path: {result}")
         if not (result.get("gaze") or {}).get("ok"):
             raise RuntimeError(f"Installed gaze backend check missing: {result}")
         return result

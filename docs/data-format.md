@@ -7,10 +7,21 @@
 | `frames/*.jpg` | 原始切帧图片 | 只读 |
 | `frames/*.json` | 猪只/设施实例 SEG | 猪只只读；设施仅显式同步时写入且有备份 |
 | `frames__annotations.json` | 整个片段的人工姿态/行为 | 自动保存与区间结束提交 |
-| `label_catalog.json` | 工作区自定义标签 | 标签管理保存 |
+| `label_catalog.json` | 工作区自定义标签与目标类型 | 标签管理保存 |
 | 配置指定的 `facilities.json` | 按机位保存的设施 SEG 模板 | 设施编辑确认后保存 |
 
 `frames` 只是示例目录名；正式 JSON 使用实际帧目录名作为前缀并放在同级。
+
+## 自定义词表
+
+`label_catalog.json` 的 `labels` 和 `target_types` 分别保存标签及设施目标类型。
+移除过的标签标识保存在 `removed_labels`，避免重开旧片段时从历史快照恢复已删除的选项。
+旧版词表缺少后两项时按空列表读取。
+
+区间的 `label_definition` 保存当时的定义。编辑标签后，新区间使用新版本标识
+`revision`。自定义目标的 `target_class` 对应设施 SEG 的 `label`，
+`target_definition` 同时保存在行为定义和 SEG 的 `attributes` 中。
+删除设施后，草稿按机位、片段路径保存待同步的实例 ID 和类别，成功同步后清除。
 
 ## 帧与时间
 

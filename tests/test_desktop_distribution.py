@@ -85,7 +85,7 @@ def test_release_plan_accepts_current_version(tmp_path, monkeypatch, event, ref_
     root = Path(__file__).resolve().parents[1]
     workflow = (root / ".github/workflows/release.yml").read_text(encoding="utf-8")
     step = workflow.split("      - name: Validate release version\n", 1)[1]
-    code = dedent(step.split("        run: |\n", 1)[1].split("\n  build:", 1)[0])
+    code = dedent(step.split("        run: |\n", 1)[1].split("\n      - name:", 1)[0])
     output = tmp_path / "github-output"
     monkeypatch.chdir(root)
     monkeypatch.setenv("GITHUB_EVENT_NAME", event)
@@ -94,6 +94,39 @@ def test_release_plan_accepts_current_version(tmp_path, monkeypatch, event, ref_
     monkeypatch.setenv("GITHUB_OUTPUT", str(output))
     exec(compile(code, "release-version-plan", "exec"), {})
     assert output.read_text() == f"version={__version__}\ntag=v{__version__}\n"
+
+
+@pytest.mark.parametrize(
+    ("releases", "refs", "error"),
+    [
+        ("v0.0.1\n", "", None),
+        ("v1.2.3\n", "", "already exists"),
+        ("", "commit\trefs/tags/v1.2.3\n", None),
+        ("", "object\trefs/tags/v1.2.3\ncommit\trefs/tags/v1.2.3^{}\n", None),
+        ("", "old\trefs/tags/v1.2.3\n", "points to old"),
+    ],
+)
+def test_release_destination(monkeypatch, releases, refs, error):
+    from scripts.check_release import check_destination
+
+    answers = iter([releases, refs, "commit\n"])
+    monkeypatch.setattr(subprocess, "check_output", lambda *args, **kwargs: next(answers))
+    if error:
+        with pytest.raises(SystemExit, match=error):
+            check_destination("owner/repo", "v1.2.3")
+    else:
+        check_destination("owner/repo", "v1.2.3")
+
+
+def test_release_destination_stops_if_github_is_unreachable(monkeypatch):
+    from scripts.check_release import check_destination
+
+    def offline(args, **kwargs):
+        raise subprocess.CalledProcessError(1, args)
+
+    monkeypatch.setattr(subprocess, "check_output", offline)
+    with pytest.raises(subprocess.CalledProcessError):
+        check_destination("owner/repo", "v1.2.3")
 
 
 def test_windows_preview_builds_installs_and_uploads_without_publishing():

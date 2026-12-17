@@ -364,7 +364,12 @@ class InlineEditor(LegacyCompletionDialog):
     def refresh_labels(self):
         previous = self.label.currentData()
         super().refresh_labels()
-        for item in getattr(self.catalog_owner, "custom_label_definitions", []):
+        definitions = list(getattr(self.catalog_owner, "custom_label_definitions", []))
+        snapshot = self.saved_definition()
+        if snapshot:
+            definitions = [d for d in definitions if d["key"] != snapshot["key"]]
+            definitions.append(snapshot)
+        for item in definitions:
             if item["dimension"] == self.dimension.currentData():
                 self.label.addItem(item["name_zh"] + " / " + item["name_en"], item["key"])
                 self.label.setItemData(self.label.count() - 1, item["definition"], Qt.ToolTipRole)
@@ -385,7 +390,15 @@ class InlineEditor(LegacyCompletionDialog):
                 self.compact_form.labelForField(field).setVisible(show)
                 field.setVisible(show)
 
+    def saved_definition(self):
+        if self.row.get("event_id"):
+            return self.row.get("_completion", {}).get("label_definition")
+        return None
+
     def custom_definition(self):
+        saved = self.saved_definition()
+        if saved and saved["key"] == self.label.currentData():
+            return saved
         return next(
             (
                 d
@@ -503,7 +516,10 @@ class InlineEditor(LegacyCompletionDialog):
         if target and self.target.findData(target) < 0:
             self.target.addItem(target + "（未定位）", target)
         self.target.setCurrentIndex(max(0, self.target.findData(target)))
-        self.state.setCurrentIndex(max(0, self.state.findData(fields.get("state"))))
+        state = fields.get("state")
+        if not row.get("event_id") and not state and fields.get("dimension") == "relation":
+            state = "present"
+        self.state.setCurrentIndex(max(0, self.state.findData(state)))
         self.scope.clear()
         self.scope.addItem("选中区间整段" if row.get("event_id") else "新区间（起止帧）", "segment")
         if row.get("event_id"):
