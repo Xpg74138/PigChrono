@@ -1,6 +1,5 @@
 import json
 import threading
-import time
 
 import pytest
 from PySide6.QtCore import Qt, QTimer
@@ -242,35 +241,49 @@ def test_removing_referenced_facility_does_not_write(window, monkeypatch):
 
 def test_slow_seek_and_save_process_gui_timers_and_keep_files_together(window, app, monkeypatch):
     main_thread = threading.get_ident()
-    ticks, readers = [], []
+    ticks = []
     read = desktop.read_frame_annotation
     write = store.write
-    window.image_thread_pool.waitForDone(5000)
+    parent = window.frame_dir.parent
+    assert window.image_thread_pool.waitForDone(5000)
     app.processEvents()
+    # The background scan may have read frame 8 before the fixture stopped it.
+    window.frame_annotations.pop(8, None)
 
-    def slow_read(*args):
-        readers.append(threading.get_ident())
-        time.sleep(0.15)
-        return read(*args)
+    def wait_for_gui(operation):
+        assert threading.get_ident() != main_thread
+        processed = threading.Event()
+
+        def tick():
+            ticks.append((operation, threading.get_ident()))
+            processed.set()
+
+        # Only let the worker finish after the UI has serviced its event loop.
+        # The timeout is a deadlock guard, not a timing assertion.
+        QTimer.singleShot(0, window, tick)
+        assert processed.wait(timeout=5), f"GUI did not process events during {operation}"
+
+    def slow_read(image, number, pig_labels):
+        assert threading.get_ident() != main_thread
+        if number == 8:  # Other frames can be prefetched in parallel.
+            wait_for_gui("seek")
+        return read(image, number, pig_labels)
 
     def slow_write(path, document):
-        assert threading.get_ident() != main_thread
-        assert path.parent == window.frame_dir.parent
-        time.sleep(0.15)
+        assert path.parent == parent
+        wait_for_gui("save")
         write(path, document)
 
     monkeypatch.setattr(desktop, "read_frame_annotation", slow_read)
     monkeypatch.setattr(store, "write", slow_write)
-    QTimer.singleShot(70, lambda: ticks.append("seek"))
     window.step_frame(7)
-    assert ticks == ["seek"] and window.frame_index == 7
-    assert readers and main_thread not in readers
+    assert window.frame_index == 7
+    assert ticks == [("seek", main_thread)]
     window.current_visualization()
     window.assign_label("standing")
     assert window.mark_start()
-    QTimer.singleShot(70, lambda: ticks.append("save"))
     assert window.mark_end()
-    assert ticks == ["seek", "save"] and main_thread not in readers
+    assert ticks == [("seek", main_thread), ("save", main_thread)]
     assert (
         json.loads(window.paths()["annotations"].read_text(encoding="utf-8"))["postures"][0][
             "start_frame"
